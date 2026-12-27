@@ -74,17 +74,86 @@ Further agents will be added here as they ship.
 
 ## Local development
 
-Not scaffolded yet. The intended setup:
+Requires [uv](https://docs.astral.sh/uv/) and Python 3.12+.
 
 ```bash
-cp .env.example .env   # provider keys + the shared service secret
-npm install
-npm run dev
+uv sync                          # install dependencies into .venv (also installs this project)
+cp .env.example .env             # then edit; every variable is optional
+uv run uvicorn catalog_ai.api.app:app --reload
 ```
 
-Run the Next.js app pointing its AI base URL at this service's local address.
+The service listens on <http://localhost:8000>. Check it is up:
+
+```bash
+curl http://localhost:8000/health
+# {"status":"ok","version":"0.1.0","anthropic_api_key_configured":false}
+```
+
+Interactive API documentation is at <http://localhost:8000/docs>.
+
+Run the Next.js app with its AI base URL pointed at `http://localhost:8000`.
+
+> **The service starts with nothing configured.** No API key is needed to start it, answer
+> `/health`, open `/docs`, or run the entire test suite. `/health` reports whether a key is
+> present without ever calling Anthropic, so it costs nothing and never blocks on the provider.
+
+### Configuration
+
+All configuration comes from the environment, or from a `.env` file (git-ignored). See
+[`.env.example`](.env.example).
+
+| Variable | Default | Purpose |
+|----------|---------|---------|
+| `ANTHROPIC_API_KEY` | unset | Credential for the model provider. Only the model adapter needs it. |
+| `CATALOG_AI_MODEL` | `claude-sonnet-5-6` | Model id used by the adapter. |
+| `CATALOG_AI_CORS_ORIGINS` | unset | Comma-separated origins allowed to call this service from a browser. Unset permits **no** cross-origin request — never `*`. |
+
+### Tests
+
+```bash
+uv run pytest
+```
+
+Five tests across three levels, all of which pass with **no network access and no API key**.
+No test ever calls a live model: the provider is reached through a port that tests satisfy with
+a stand-in.
+
+| Level | What it covers |
+|-------|----------------|
+| `tests/unit/` | Settings resolution; the import guard that enforces the layering rule |
+| `tests/integration/` | The use case crossing the model-provider boundary through its port |
+| `tests/e2e/` | The `/health` journey; cross-origin behaviour |
+
+### Quality gates
+
+All four must pass before a change is done:
+
+```bash
+uv run ruff check .
+uv run ruff format --check .
+uv run mypy src
+uv run pytest
+```
+
+### Layout
+
+```text
+src/catalog_ai/
+├── domain/          # entities and business rules (no web framework, no SDKs, no I/O)
+├── application/     # use cases, and ports declared as typing.Protocol
+├── infrastructure/  # adapters: model provider, settings, release metadata
+└── api/             # routers, wire schemas, and the single composition point
+prompts/             # versioned prompt files
+tests/{unit,integration,e2e}/
+```
+
+Dependencies point inward only. `domain` and `application` import no web framework, no provider
+SDK and no I/O library — enforced automatically by `tests/unit/test_architecture.py`, not by
+anyone remembering to check.
 
 ## Status
 
-Early. The repository is being set up around the first agent (listing copy from a
-product photo).
+Early, but running. The skeleton is in place: layered structure, environment-driven
+configuration, `GET /health`, a model-provider port with a Claude adapter behind it, and the
+quality gates green. No AI feature has shipped yet; the first one is listing copy from a product
+photo.
