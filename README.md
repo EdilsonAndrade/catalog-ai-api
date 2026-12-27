@@ -74,12 +74,13 @@ Further agents will be added here as they ship.
 
 ## Local development
 
-Requires [uv](https://docs.astral.sh/uv/) and Python 3.12+.
+Requires [uv](https://docs.astral.sh/uv/), Python 3.12+ and GNU make. On Windows, install make
+with `winget install ezwinports.make`, then open a new terminal.
 
 ```bash
 uv sync                          # install dependencies into .venv (also installs this project)
 cp .env.example .env             # then edit; every variable is optional
-uv run uvicorn catalog_ai.api.app:app --reload
+make dev                         # run the API with auto-reload on port 8000
 ```
 
 The service listens on <http://localhost:8000>. Check it is up:
@@ -90,6 +91,17 @@ curl http://localhost:8000/health
 ```
 
 Interactive API documentation is at <http://localhost:8000/docs>.
+
+All commands, run from the repository root:
+
+| Command | What it does |
+|---------|--------------|
+| `make` or `make help` | List every target |
+| `make dev` | Run the API on port 8000 with auto-reload |
+| `make test` | Run the tests with pytest |
+| `make lint` | Check lint rules and formatting with ruff |
+| `make typecheck` | Check types in `src` with mypy |
+| `make check` | Run lint, typecheck and test, stopping at the first failure |
 
 Run the Next.js app with its AI base URL pointed at `http://localhost:8000`.
 
@@ -111,7 +123,7 @@ All configuration comes from the environment, or from a `.env` file (git-ignored
 ### Tests
 
 ```bash
-uv run pytest
+make test
 ```
 
 Five tests across three levels, all of which pass with **no network access and no API key**.
@@ -126,7 +138,7 @@ a stand-in.
 
 ### Quality gates
 
-All four must pass before a change is done:
+All four must pass before a change is done. `make check` runs them in this order:
 
 ```bash
 uv run ruff check .
