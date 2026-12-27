@@ -1,9 +1,8 @@
-# VoxelasDuo API
+# Catalog AI API
 
-AI service for the **Voxelas** app.
+AI service for the app.
 
-This repository hosts the app's AI agents. It is a separate service from the Voxelas
-Next.js app: the Next.js API keeps owning the database and all business logic, and
+This repository hosts the app's AI agents. It is a separate service from the Next.js app: the Next.js API keeps owning the database and all business logic, and
 calls this service only for AI features.
 
 ## Why a separate service
@@ -33,10 +32,10 @@ calls this service only for AI features.
 ## Architecture
 
 ```
-Voxelas app (Next.js)
+app (Next.js)
   ├── owns: Postgres / schema / migrations
   ├── owns: auth, sessions, permissions, billing
-  └── calls ──► VoxelasDuo API (this service)
+  └── calls ──► Catalog AI API (this service)
                   ├── AI agents
                   └── calls ──► model providers
 ```
