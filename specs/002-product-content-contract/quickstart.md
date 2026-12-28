@@ -16,7 +16,7 @@ That is the point of the item: both halves are complete and checkable before the
 | 2 | Python toolchain installed | `uv --version` |
 | 3 | Frontend repository at `../voxelasduo-app`, dependencies installed | `cd ../voxelasduo-app && npm install` |
 | 4 | Playwright browsers installed (first run only) | `cd ../voxelasduo-app && npx playwright install chromium` |
-| 5 | Admin login for the frontend | Existing admin credentials, or `npm run seed:admin` |
+| 5 | Admin login for the **manual** walk-through | Existing admin credentials, or `npm run seed:admin`. The automated suite does not need this: it generates its own admin in a throwaway database |
 | 6 | Mock mode on | `NEXT_PUBLIC_CATALOG_AI_MOCK=1` in `../voxelasduo-app/.env.local` |
 
 ## Test data
@@ -158,11 +158,17 @@ uv run pytest
 
 ```bash
 cd ../voxelasduo-app
-npm run lint
 npm test                      # vitest: HEIC conversion, resize, photo count,
                               # title limits, SSE parsing, apply-to-form mapping
-npx playwright test           # Stories 2–5 end to end against the fake,
-                              # at 375 px and at desktop width
+# Pare o seu `npm run dev` antes: o Next 16 só permite um `next dev` por
+# diretório, e o suíte sobe o seu próprio servidor.
+npm run e2e                   # Stories 2–5 end to end, at 375 px and at desktop
+                              # width, then the photo-preparation cases against
+                              # a server with the fake off. Two invocations,
+                              # because Next allows only one `next dev` per
+                              # directory. Each one starts its own in-memory
+                              # MongoDB and generates its own admin: the store's
+                              # Atlas database is never touched.
 ```
 
 ---
@@ -171,7 +177,8 @@ npx playwright test           # Stories 2–5 end to end against the fake,
 
 - [ ] Every step in Parts A–E produced its expected result.
 - [ ] `make check` passes in this repository.
-- [ ] `npm run lint`, `npm test` and `npx playwright test` pass in the frontend.
+- [ ] `npm test` and `npm run e2e` pass in the frontend. (`npm run lint` is broken independently of
+      this feature: Next 16 removed `next lint` and the repository has no ESLint configuration.)
 - [ ] Step A7 was performed and the contract-example test did fail on the deliberate change.
 - [ ] No photo other than JPEG, PNG or WebP, and none over 5 MB, was seen leaving the browser (C3).
 - [ ] A product saved before this feature opens, edits and saves untouched (D9), and clearing the

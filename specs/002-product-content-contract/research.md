@@ -157,10 +157,19 @@ because the platform cannot decode the format, scoped to one wrapper module, laz
 
 ## R-005: How the panel chooses the fake
 
-**Decision**: Two public environment variables read at the client boundary:
-`NEXT_PUBLIC_CATALOG_AI_URL` (the address the panel calls) and `NEXT_PUBLIC_CATALOG_AI_MOCK`
-(`"1"` selects the fake). A single `criarClienteConteudoProduto()` factory returns either the real
-client or the fake; the panel receives the client and never reads the variables itself.
+**Decision**: Three public environment variables read at the client boundary:
+`NEXT_PUBLIC_CATALOG_AI_URL` (the address the panel calls), `NEXT_PUBLIC_CATALOG_AI_MOCK`
+(`"1"` selects the fake) and `NEXT_PUBLIC_AI_PANEL_DISABLED` (`true`, `1`, `yes` or `sim` hides the
+button and the panel altogether; empty or absent shows them). A single
+`criarClienteConteudoProduto()` factory returns either the real client or the fake, and
+`painelDesativado()` answers the third; the panel receives the client and never reads the variables
+itself.
+
+The third variable was added on 2026-12-28, after the panel was built: the branch ships to production
+before the AI service exists, and a button that promises generated content but returns scripted text
+cannot be visible to a real seller. It errs towards hiding — several truthy spellings switch it on —
+because showing the panel by mistake is the failure that reaches production, while hiding it by
+mistake is fixed by clearing the variable.
 
 **Rationale**: FR-010 requires switching to be configuration only, with no change to the panel. The
 factory is the one place that knows which is which, so the panel is identical in both modes and the
@@ -215,6 +224,21 @@ feature installs Playwright there and adds a `jsdom` environment for the compone
 Story 1 (the contract) is not a UI story and has no HTTP endpoint to exercise, so its "end to end"
 is the Python test that parses the contract document's example stream against the shared shapes —
 this is what makes the contract executable rather than prose, and it is why SC-008 exists.
+
+**The database the end-to-end layer writes to** (decided 2026-12-28, during implementation): its own,
+started by `e2e/global-setup.ts` with `mongodb-memory-server` and stopped at the end. Two cases save a
+real product and all of them sign in, and the only database the repository is configured against is
+the live store's Atlas cluster. The setup seeds an admin whose e-mail and password are generated per
+run — so no test credential exists in the repository — plus one category and the one product FR-034
+needs, saved without the `tituloShopee` key.
+
+Two mechanics follow from it. The web servers are declared on the projects rather than at the top of
+`playwright.config.ts`, because a top-level `webServer` starts **before** `globalSetup` (see
+`createGlobalSetupTasks` in the Playwright runner) and would inherit the Atlas URI from `.env.local`;
+and `@next/env` only fills a variable that is not already in `process.env`, so the URI exported by
+the setup is the one the server uses. The suite also runs as two invocations (`npm run e2e`), because
+the fake is switched by a build-time `NEXT_PUBLIC_*` value and Next 16 refuses a second `next dev` in
+the same directory.
 
 **New dependency justification (Principle IV, frontend)**: `@playwright/test` (dev) — required by
 Principle II for UI stories, no alternative satisfies it; `jsdom` + `@testing-library/react` (dev) —
