@@ -10,6 +10,7 @@ dependencies = [
     "pydantic>=2.9",
     "pydantic-settings>=2.6",
     "anthropic>=0.40",
+    "python-multipart>=0.0.37",
 ]
 
 [dependency-groups]
