@@ -18,6 +18,26 @@ and a task is done only when those tests pass.
 **Organization**: Grouped by user story, so each story can be implemented, tested and demonstrated on
 its own.
 
+## Scope of the 2026-12-28 implementation run
+
+Decision (asked and answered during `/speckit.implement`): this run delivers **Phase 1 (Setup),
+Phase 2 (Foundational) and Phase 3 (User Story 1)** — T001–T025 — and stops at the MVP checkpoint.
+Phase 2 is included because it is marked as blocking every story and User Story 1 cannot be built
+without it. T026–T048 (US2–US5 and Polish) are left for a later run.
+
+Two consequences of stopping at T025, both by design of the task split and not defects of it:
+
+- a request that breaks the agreement is not yet turned into the contract's JSON refusal — that is
+  T032 in User Story 3 — so `RequestRejected` currently escapes the endpoint;
+- a provider failure is not yet mapped to its two delivery paths, and the two time limits are not
+  yet enforced — T035 and T037 in User Story 4.
+
+One task moved between phases. T015 binds `AnthropicLlm` to `ProductContentLlmPort`, and
+`mypy --strict` rejects that binding until T019 has given the adapter the port's two methods — so
+T015 cannot be green on its own at the Phase 2 checkpoint. It is landed with T019 in Phase 3
+instead. Phase 2's checkpoint is unaffected: the rules, the port, the encoder and the stand-ins all
+exist without it.
+
 ## Format: `[ID] [P?] [Story] Description`
 
 - **[P]**: can run in parallel — different files, no dependency on an unfinished task
@@ -36,8 +56,8 @@ its own.
 
 **Purpose**: the one dependency this feature needs, and the home for the opt-in live test.
 
-- [ ] T001 Confirm `python-multipart>=0.0.37` is in `[project.dependencies]` in `pyproject.toml` and installed (`uv sync`) — FastAPI raises at import time on a `File`/`Form` parameter without it. It was added to `pyproject.toml` and `uv.lock` during planning, so this is a check; add it if it is gone *(tests: none of its own; proven by T024, whose endpoint tests cannot even import the router until this is in place)*
-- [ ] T002 [P] Create `tests/live/__init__.py` and `tests/live/conftest.py`, where the fixture skips the whole directory unless `RUN_LIVE_TESTS=1`, so no routine `uv run pytest` can ever bill an API call *(tests: `uv run pytest tests/live` reports "skipped", and `RUN_LIVE_TESTS=1 uv run pytest tests/live --collect-only` lists the test)*
+- [X] T001 Confirm `python-multipart>=0.0.37` is in `[project.dependencies]` in `pyproject.toml` and installed (`uv sync`) — FastAPI raises at import time on a `File`/`Form` parameter without it. It was added to `pyproject.toml` and `uv.lock` during planning, so this is a check; add it if it is gone *(tests: none of its own; proven by T024, whose endpoint tests cannot even import the router until this is in place)*
+- [X] T002 [P] Create `tests/live/__init__.py` and `tests/live/conftest.py`, where the fixture skips the whole directory unless `RUN_LIVE_TESTS=1`, so no routine `uv run pytest` can ever bill an API call *(tests: `uv run pytest tests/live` reports "skipped", and `RUN_LIVE_TESTS=1 uv run pytest tests/live --collect-only` lists the test)*
 
 ---
 
@@ -50,19 +70,19 @@ its own.
 Every task here is written test-first: the test is added and **must fail** before the code is
 written (Principle II).
 
-- [ ] T003 [P] Write failing unit tests for the title rule in `tests/unit/test_product_content_rules.py`: a title inside its limit is returned unchanged; one over the limit is cut at the last whole word and never mid-word; a single word longer than the limit is cut hard at the limit rather than returned empty; trailing whitespace and a dangling comma are stripped; accented Portuguese counts as characters, not bytes, so a 60-character accented title survives; `fit_titles` applies 60 to `short` and 120 to `long` and returns a valid `Titles`
-- [ ] T004 Implement `fit_title(text, limit)` and `fit_titles(draft)` in `src/catalog_ai/domain/product_content.py` *(tests: T003; FR-010, FR-011)*
-- [ ] T005 [P] Write failing unit tests for format sniffing in `tests/unit/test_product_content_rules.py`: JPEG, PNG and WebP magic bytes each return their media type; an empty body, a PDF header and a truncated RIFF header all return `None`
-- [ ] T006 Implement `sniff_media_type(data)` in `src/catalog_ai/domain/product_content.py` — magic bytes only, no new dependency *(tests: T005; FR-018)*
-- [ ] T007 [P] Write failing unit tests for request validation in `tests/unit/test_product_content_rules.py`: zero parts raises `no_photo` with `photo_index` `None`; six parts raise `too_many_photos`; a part whose bytes are not an accepted image raises `unsupported_format` naming its index; a part over `MAX_PHOTO_BYTES` raises `photo_too_large` naming its index; a photo declared `image/jpeg` whose bytes are PNG is refused; exactly five photos each exactly at the size limit are accepted; the index reported is the **first** offending photo in received order
-- [ ] T008 Implement `Photo`, `RequestRejected` and `validate_photos(parts)` in `src/catalog_ai/domain/product_content.py`, per data-model.md §3 *(tests: T007; FR-001, FR-018, FR-019)*
-- [ ] T009 [P] Add `DraftTitles`, `ProductFacts`, `FIRST_RESULT_TIMEOUT_SECONDS = 30` and `TOTAL_RUN_TIMEOUT_SECONDS = 120` to `src/catalog_ai/domain/product_content.py` — leave every existing shape untouched *(tests: no tests of their own, being plain shapes and constants; exercised by T003–T008 and T020)*
-- [ ] T010 [P] Create `src/catalog_ai/application/errors.py` with `ProviderFailure`, carrying a readable Portuguese message and never the provider's own text *(tests: covered by T020 and T037)*
-- [ ] T011 Add `ProductContentLlmPort` to `src/catalog_ai/application/ports.py` with the two async operations from data-model.md §4, leaving `LlmPort` unchanged so `RaisingLlm` and `StubLlm` keep satisfying it *(tests: the existing `tests/unit/test_architecture.py` must stay green, proving `application` still imports nothing forbidden)*
-- [ ] T012 [P] Write failing unit tests for the SSE encoder in `tests/unit/test_sse.py`: one event renders as `event: <name>\ndata: <json>\n\n`; the JSON is compact and `snake_case`; a non-ASCII Portuguese character survives unescaped; `done` renders with `{}`; the encoder's output for the contract's own example payloads matches `contracts/product-content.md` §5 line for line
-- [ ] T013 Implement the encoder in `src/catalog_ai/api/sse.py` *(tests: T012; FR-002, FR-003)*
-- [ ] T014 [P] Extend `tests/fakes.py` with `FakeProductContentLlm`: canned facts and description chunks, a recorded call log, and switches to fail before the facts call, fail part-way through the description, return an objection count outside 3–5 once then correctly, return it wrongly twice, and stall past a timeout *(tests: it is test code; its own behaviour is asserted by the tests that use it)*
-- [ ] T015 Add `get_product_content_llm` to `src/catalog_ai/api/dependencies.py`, binding `AnthropicLlm` to the new port — the single wiring point, so a test substitutes with one `dependency_overrides` entry *(tests: T024 relies on exactly this override working)*
+- [X] T003 [P] Write failing unit tests for the title rule in `tests/unit/test_product_content_rules.py`: a title inside its limit is returned unchanged; one over the limit is cut at the last whole word and never mid-word; a single word longer than the limit is cut hard at the limit rather than returned empty; trailing whitespace and a dangling comma are stripped; accented Portuguese counts as characters, not bytes, so a 60-character accented title survives; `fit_titles` applies 60 to `short` and 120 to `long` and returns a valid `Titles`
+- [X] T004 Implement `fit_title(text, limit)` and `fit_titles(draft)` in `src/catalog_ai/domain/product_content.py` *(tests: T003; FR-010, FR-011)*
+- [X] T005 [P] Write failing unit tests for format sniffing in `tests/unit/test_product_content_rules.py`: JPEG, PNG and WebP magic bytes each return their media type; an empty body, a PDF header and a truncated RIFF header all return `None`
+- [X] T006 Implement `sniff_media_type(data)` in `src/catalog_ai/domain/product_content.py` — magic bytes only, no new dependency *(tests: T005; FR-018)*
+- [X] T007 [P] Write failing unit tests for request validation in `tests/unit/test_product_content_rules.py`: zero parts raises `no_photo` with `photo_index` `None`; six parts raise `too_many_photos`; a part whose bytes are not an accepted image raises `unsupported_format` naming its index; a part over `MAX_PHOTO_BYTES` raises `photo_too_large` naming its index; a photo declared `image/jpeg` whose bytes are PNG is refused; exactly five photos each exactly at the size limit are accepted; the index reported is the **first** offending photo in received order
+- [X] T008 Implement `Photo`, `RequestRejected` and `validate_photos(parts)` in `src/catalog_ai/domain/product_content.py`, per data-model.md §3 *(tests: T007; FR-001, FR-018, FR-019)*
+- [X] T009 [P] Add `DraftTitles`, `ProductFacts`, `FIRST_RESULT_TIMEOUT_SECONDS = 30` and `TOTAL_RUN_TIMEOUT_SECONDS = 120` to `src/catalog_ai/domain/product_content.py` — leave every existing shape untouched *(tests: no tests of their own, being plain shapes and constants; exercised by T003–T008 and T020)*
+- [X] T010 [P] Create `src/catalog_ai/application/errors.py` with `ProviderFailure`, carrying a readable Portuguese message and never the provider's own text *(tests: covered by T020 and T037)*
+- [X] T011 Add `ProductContentLlmPort` to `src/catalog_ai/application/ports.py` with the two async operations from data-model.md §4, leaving `LlmPort` unchanged so `RaisingLlm` and `StubLlm` keep satisfying it *(tests: the existing `tests/unit/test_architecture.py` must stay green, proving `application` still imports nothing forbidden)*
+- [X] T012 [P] Write failing unit tests for the SSE encoder in `tests/unit/test_sse.py`: one event renders as `event: <name>\ndata: <json>\n\n`; the JSON is compact and `snake_case`; a non-ASCII Portuguese character survives unescaped; `done` renders with `{}`; the encoder's output for the contract's own example payloads matches `contracts/product-content.md` §5 line for line
+- [X] T013 Implement the encoder in `src/catalog_ai/api/sse.py` *(tests: T012; FR-002, FR-003)*
+- [X] T014 [P] Extend `tests/fakes.py` with `FakeProductContentLlm`: canned facts and description chunks, a recorded call log, and switches to fail before the facts call, fail part-way through the description, return an objection count outside 3–5 once then correctly, return it wrongly twice, and stall past a timeout *(tests: it is test code; its own behaviour is asserted by the tests that use it)*
+- [ ] T015 **(moved to Phase 3, landed with T019)** Add `get_product_content_llm` to `src/catalog_ai/api/dependencies.py`, binding `AnthropicLlm` to the new port — the single wiring point, so a test substitutes with one `dependency_overrides` entry *(tests: T024 relies on exactly this override working)*
 
 **Checkpoint**: the rules, the port, the encoder and the stand-ins exist; story work can begin.
 
