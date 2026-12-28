@@ -52,6 +52,29 @@ class StubLlm:
         return self.response
 
 
+class RaisingProductContentLlm:
+    """Satisfies `ProductContentLlmPort`, but fails loudly if anything actually calls it.
+
+    The product-content twin of `RaisingLlm`, and installed as the default stand-in by
+    `make_client` for the same reason: a test that reaches the real provider should fail with a
+    traceback pointing at whatever made the call, not pass because no key was configured.
+    """
+
+    async def draft_product_facts(self, photos: Sequence[Photo], note: str) -> ProductFacts:
+        raise AssertionError(
+            f"The model provider was contacted when it must not be: draft_product_facts with "
+            f"{len(photos)} photo(s) and a {len(note)}-character note."
+        )
+
+    async def stream_description(
+        self, photos: Sequence[Photo], note: str, titles: Titles
+    ) -> AsyncIterator[str]:
+        raise AssertionError(
+            "The model provider was contacted when it must not be: stream_description."
+        )
+        yield ""  # unreachable; makes this an async generator, as the port requires
+
+
 DEFAULT_SHORT_TITLE = "Suporte de Headset Preto Fosco Impresso em 3D"
 DEFAULT_LONG_TITLE = (
     "Suporte de Headset em Impressão 3D Preto Fosco — Base Antiderrapante, "

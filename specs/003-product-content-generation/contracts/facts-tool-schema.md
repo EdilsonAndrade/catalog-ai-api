@@ -42,8 +42,7 @@ It is internal: nothing here reaches the storefront.
     },
     "objecoes": {
       "type": "array",
-      "minItems": 3,
-      "maxItems": 5,
+      "description": "De 3 a 5 objeções. Menos de 3 ou mais de 5 faz a resposta ser recusada.",
       "items": {
         "type": "object",
         "properties": {
@@ -90,9 +89,16 @@ guarantee:
   overshoots by three characters has not failed. The service cuts the title at the last whole word
   inside the limit (`fit_title`). The schema's `description` states the limit so the model aims for
   it; the domain makes it true.
-- **Objections**: `minItems`/`maxItems` are declared, and the use case still checks the count,
-  retries once and then fails (FR-016). A schema is a request to a generator, not a validator of
-  record.
+- **Objections**: the count is stated in the field's `description` and enforced by the use case,
+  which retries once and then fails (FR-016). A schema is a request to a generator, not a validator
+  of record.
+
+  `minItems`/`maxItems` were declared in the first version of this document and had to be removed
+  during implementation (2026-12-28): a strict tool carrying either rejects the whole request with
+  `400 tools.0.custom: For 'array' type, 'minItems' values other than 0 or 1 are not supported`.
+  Declaring the range here therefore bought nothing and made **every** call fail, so the range is
+  asked for in words. Verified against the live API before and after the change; the range itself
+  is unchanged and is still enforced, one layer up.
 
 ## The second call
 

@@ -7,10 +7,21 @@ import pytest
 from fastapi.testclient import TestClient
 
 from catalog_ai.api.app import create_app
-from catalog_ai.api.dependencies import get_llm, get_settings
-from catalog_ai.application.ports import LlmPort
+from catalog_ai.api.dependencies import get_llm, get_product_content_llm, get_settings
+from catalog_ai.application.ports import LlmPort, ProductContentLlmPort
 from catalog_ai.infrastructure.settings import Settings
-from tests.fakes import RaisingLlm
+from tests.fakes import RaisingLlm, RaisingProductContentLlm
+
+
+@pytest.fixture
+def anyio_backend() -> str:
+    """Run every `@pytest.mark.anyio` test on asyncio alone.
+
+    anyio's plugin would otherwise offer trio as well, and trio is not a dependency of this
+    project: the service runs on asyncio under uvicorn, so a second backend would test a
+    runtime nothing deploys on.
+    """
+    return "asyncio"
 
 
 @pytest.fixture(autouse=True)
@@ -41,15 +52,22 @@ def make_client() -> Iterator[Callable[..., TestClient]]:
     `settings` is passed to `create_app` *and* installed as a dependency override: the CORS
     middleware is configured when the app is built, so an override alone cannot reach it.
 
-    The stand-in defaults to `RaisingLlm`, so any request that reaches the model provider
-    fails the test instead of quietly succeeding.
+    Both stand-ins default to the raising ones, so any request that reaches the model
+    provider fails the test instead of quietly succeeding.
     """
     created: list[TestClient] = []
 
-    def _make(settings: Settings, llm: LlmPort | None = None) -> TestClient:
+    def _make(
+        settings: Settings,
+        llm: LlmPort | None = None,
+        content_llm: ProductContentLlmPort | None = None,
+    ) -> TestClient:
         app = create_app(settings=settings)
         app.dependency_overrides[get_settings] = lambda: settings
         app.dependency_overrides[get_llm] = lambda: llm if llm is not None else RaisingLlm()
+        app.dependency_overrides[get_product_content_llm] = lambda: (
+            content_llm if content_llm is not None else RaisingProductContentLlm()
+        )
         client = TestClient(app)
         created.append(client)
         return client

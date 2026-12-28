@@ -9,7 +9,7 @@ from typing import Annotated
 
 from fastapi import Depends
 
-from catalog_ai.application.ports import LlmPort
+from catalog_ai.application.ports import LlmPort, ProductContentLlmPort
 from catalog_ai.infrastructure.anthropic_llm import AnthropicLlm
 from catalog_ai.infrastructure.settings import Settings
 
@@ -29,5 +29,19 @@ def get_llm(settings: Annotated[Settings, Depends(get_settings)]) -> LlmPort:
     return AnthropicLlm(settings)
 
 
+def get_product_content_llm(
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> ProductContentLlmPort:
+    """Bind the same Anthropic adapter to the product-content port.
+
+    The same class as `get_llm` returns, behind a second protocol: Principle III allows one
+    adapter per provider, and this is the single place it is constructed for this feature. A
+    test substitutes the whole provider with one `dependency_overrides` entry against this
+    function -- which is also why the endpoint depends on the port and never on the adapter.
+    """
+    return AnthropicLlm(settings)
+
+
 SettingsDep = Annotated[Settings, Depends(get_settings)]
 LlmDep = Annotated[LlmPort, Depends(get_llm)]
+ProductContentLlmDep = Annotated[ProductContentLlmPort, Depends(get_product_content_llm)]

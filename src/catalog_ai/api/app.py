@@ -4,7 +4,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from catalog_ai.api.dependencies import get_settings
-from catalog_ai.api.routers import health
+from catalog_ai.api.routers import health, product_content
 from catalog_ai.infrastructure.settings import Settings
 from catalog_ai.infrastructure.version import get_release
 
@@ -35,6 +35,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
 
     app.include_router(health.router)
+    app.include_router(product_content.router)
     return app
 
 

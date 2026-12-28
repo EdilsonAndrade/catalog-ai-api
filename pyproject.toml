@@ -17,6 +17,10 @@ dependencies = [
 dev = [
     "pytest>=8.3",
     "httpx>=0.27",
+    # The async test runner. Already present as a transitive dependency of httpx and
+    # starlette; declared here because the streaming tests depend on its pytest plugin
+    # (`@pytest.mark.anyio`) directly, and Principle IV asks for that to be visible.
+    "anyio>=4.0",
     "mypy>=1.13",
     "ruff>=0.8",
 ]
