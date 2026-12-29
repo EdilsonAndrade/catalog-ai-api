@@ -35,7 +35,7 @@ from catalog_ai.domain.product_content import (
     RequestRejected,
     validate_photos,
 )
-from catalog_ai.domain.product_image import ImageRequest, resolve_scene_count
+from catalog_ai.domain.product_image import ImageRequest, resolve_parts, resolve_scene_count
 from catalog_ai.infrastructure.image_pipeline import normalise
 
 router = APIRouter(prefix="/v1", tags=["product-content"])
@@ -59,9 +59,11 @@ async def create_product_content(
     settings: SettingsDep,
     photos: Annotated[list[UploadFile] | None, File()] = None,
     note: Annotated[str | None, Form()] = None,
-    generate_images: Annotated[bool, Form()] = False,
+    generate_images: Annotated[bool | None, Form()] = None,
+    generate_text: Annotated[bool | None, Form()] = None,
+    generate_objections: Annotated[bool | None, Form()] = None,
 ) -> Response:
-    """Stream the five results for one to five photos and an optional note.
+    """Stream the results for one to five photos, an optional note and the three switches.
 
     `photos` defaults to None rather than being required by the framework: zero parts is
     `no_photo` in the contract's own words, which the domain says and FastAPI's 422 would not.
@@ -69,28 +71,37 @@ async def create_product_content(
     `note` is collapsed to `""` when absent, empty or blank -- the contract makes absent and
     empty equivalent, so the provider must not be able to tell them apart.
 
+    Each switch defaults to `None`, meaning absent, which `resolve_parts` reads as "yes". That
+    is what keeps a request sending no switches identical to a contract 1.0 request.
+
     Returns `Response` rather than `StreamingResponse` because a refused request is an ordinary
     JSON body: the whole point of pulling the first event here is that the status line is still
     open to negotiation at this stage.
     """
-    parts = [((photo.content_type or ""), await photo.read()) for photo in photos or []]
+    try:
+        # Decided before the uploads are read: a run that can produce nothing should not cost
+        # the seller the time of sending their photos anywhere, let alone a provider call.
+        parts = resolve_parts(generate_images, generate_text, generate_objections)
+    except RequestRejected as rejected:
+        return _refusal(rejected.error)
+
+    uploaded = [((photo.content_type or ""), await photo.read()) for photo in photos or []]
 
     try:
         # Judged from the bytes, never from the declared type.
-        validated = validate_photos(parts)
+        validated = validate_photos(uploaded)
     except RequestRejected as rejected:
         # No provider call has been made, and none will be: a bad request costs nothing.
         return _refusal(rejected.error)
 
     cleaned_note = (note or "").strip()
 
-    # Phase B of EDI-160 defaults `generate_images` to *false*, while contract 1.1 says absent
-    # means true. The flip belongs with the other two switches, which arrive together in T020:
-    # turning images on by default before `generate_text` and `generate_objections` exist would
-    # make every existing caller pay for images it never asked for and cannot switch off.
+    # `images` is the single runtime signal that images were asked for: the use case produces
+    # image events when, and only when, it is not None. `parts.images` is the decision; this
+    # generator is that decision made concrete, so the two cannot drift apart.
     images = None
     scene_count = 0
-    if generate_images:
+    if parts.images:
         scene_count = resolve_scene_count(None)
         # An async generator does not start until it is first iterated, so building it here
         # costs nothing; the run reaches it only after the five text results.
@@ -106,6 +117,7 @@ async def create_product_content(
         llm,
         validated,
         cleaned_note,
+        parts=parts,
         images=images,
         image_count=scene_count,
     )

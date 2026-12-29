@@ -20,7 +20,7 @@ from typing import Any
 from fastapi.testclient import TestClient
 from PIL import Image
 
-from catalog_ai.domain.product_content import RESULT_EVENT_ORDER, EventName
+from catalog_ai.domain.product_content import RESULT_EVENT_ORDER, ErrorCode, EventName
 from catalog_ai.domain.product_image import (
     DEFAULT_SCENE_IMAGES,
     MAX_IMAGE_BYTES,
@@ -56,13 +56,28 @@ def _post(
     *,
     photos: int = 1,
     note: str | None = None,
-    generate_images: bool = True,
+    generate_images: bool | None = True,
+    generate_text: bool | None = None,
+    generate_objections: bool | None = None,
 ) -> Any:
+    """One request, with each switch sent only when it is not `None`.
+
+    `None` means the field is left out of the form altogether, which is how a contract 1.0
+    caller and the "absent means yes" rule are tested -- sending `"true"` would prove something
+    else entirely.
+    """
     files = [
         ("photos", (f"foto{index}.jpg", JPEG + bytes([index]), "image/jpeg"))
         for index in range(photos)
     ]
-    data: dict[str, str] = {"generate_images": str(generate_images).lower()}
+    switches = {
+        "generate_images": generate_images,
+        "generate_text": generate_text,
+        "generate_objections": generate_objections,
+    }
+    data: dict[str, str] = {
+        field: str(value).lower() for field, value in switches.items() if value is not None
+    }
     if note is not None:
         data["note"] = note
     return client.post(ENDPOINT, files=files, data=data)
@@ -228,3 +243,113 @@ def test_the_image_bytes_are_the_providers_picture_normalised(
     assert isinstance(centre, tuple)
     red, green, blue = centre[0], centre[1], centre[2]
     assert green > red and green > blue, f"expected the fake's green, got {centre}"
+
+
+def test_each_part_can_be_switched_off(
+    make_settings: Callable[..., Settings],
+    make_client: Callable[..., TestClient],
+) -> None:
+    """User Story 2, over HTTP: three runs, each missing exactly the part it switched off.
+
+    Driven as one test over three requests rather than three tests, because what User Story 2
+    promises is the *independence* of the parts -- that switching one off leaves the others
+    untouched. Three separate tests would each prove an absence; together, here, they prove
+    that only the absence asked for happened.
+    """
+    text_events = {EventName.TITLES.value, EventName.DESCRIPTION.value}
+    image_events = {EventName.IMAGE.value, EventName.IMAGE_SUMMARY.value}
+
+    def _run(**switches: bool) -> tuple[list[str], FakeProductContentLlm, FakeProductImageLlm]:
+        content = FakeProductContentLlm()
+        images = FakeProductImageLlm()
+        client = make_client(make_settings(), content_llm=content, image_llm=images)
+        response = _post(client, note="Suporte de headset preto fosco.", **switches)
+        assert response.status_code == 200
+        return _names(response.text), content, images
+
+    # Images off: the text is whole, and the image provider is never contacted at all.
+    names, content, images = _run(generate_images=False)
+    assert set(names) & image_events == set()
+    assert text_events <= set(names)
+    assert EventName.OBJECTIONS.value in names
+    assert images.attempts == [], "switching images off must not merely discard them"
+
+    # Text off: the titles and the description are gone, and so is their provider call. The
+    # dimensions stay -- contract 1.1 §1 scopes `generate_text` to the titles and description.
+    names, content, images = _run(generate_text=False)
+    assert set(names) & text_events == set()
+    assert names[0] == EventName.DIMENSIONS.value
+    assert EventName.OBJECTIONS.value in names
+    assert EventName.IMAGE.value in names
+    assert content.description_calls == 0
+
+    # Objections off: everything else survives, and the facts call still happened for the rest.
+    names, content, images = _run(generate_objections=False)
+    assert EventName.OBJECTIONS.value not in names
+    assert text_events <= set(names)
+    assert image_events <= set(names)
+    assert content.facts_calls == 1
+
+    # Whatever was switched off, the run still ends the only way a run may end.
+    for switched_off in ({"generate_images": False}, {"generate_text": False}):
+        names, _, _ = _run(**switched_off)
+        assert names[-1] == EventName.DONE.value
+
+
+def test_a_request_sending_no_switches_still_carries_the_1_0_sequence(
+    make_settings: Callable[..., Settings],
+    make_client: Callable[..., TestClient],
+) -> None:
+    """The compatibility promise, end to end: the storefront's current call keeps working.
+
+    Contract 1.1 reads every absent switch as *true*, so this run produces images too. What 1.0
+    guaranteed was the five text results in a fixed order and nothing about unknown events, so
+    that is what is asserted -- against a receiver that ignores what it does not recognise.
+    """
+    images = FakeProductImageLlm()
+    client = make_client(
+        make_settings(),
+        content_llm=FakeProductContentLlm(),
+        image_llm=images,
+    )
+
+    response = _post(client, generate_images=None)
+
+    assert response.status_code == 200
+    names = _names(response.text)
+
+    known = {event.value for event in RESULT_EVENT_ORDER}
+    text_only = [name for name in names if name in known]
+    collapsed = [
+        name for index, name in enumerate(text_only) if index == 0 or text_only[index - 1] != name
+    ]
+    assert collapsed == [event.value for event in RESULT_EVENT_ORDER]
+
+    # Absent means yes, so the images really were generated: without this the test above would
+    # pass just as well against a service that had quietly stopped producing them.
+    assert len(_payloads(response.text, EventName.IMAGE)) == DEFAULT_SCENE_IMAGES
+    assert len(images.attempts) == DEFAULT_SCENE_IMAGES
+
+
+def test_a_run_that_asks_for_nothing_is_refused_without_touching_a_provider(
+    make_settings: Callable[..., Settings],
+    make_client: Callable[..., TestClient],
+) -> None:
+    """FR-002 over HTTP: a plain 400, a JSON body, and not one provider call."""
+    content = FakeProductContentLlm()
+    images = FakeProductImageLlm()
+    client = make_client(make_settings(), content_llm=content, image_llm=images)
+
+    response = _post(
+        client,
+        generate_images=False,
+        generate_text=False,
+        generate_objections=False,
+    )
+
+    assert response.status_code == 400
+    assert response.headers["content-type"].startswith("application/json")
+    assert response.json()["code"] == ErrorCode.NOTHING_REQUESTED.value
+
+    assert content.calls == []
+    assert images.attempts == []

@@ -93,11 +93,11 @@ nothing.
 
 **Independent Test**: switch each part off in turn and confirm only the remaining parts produce events.
 
-- [ ] T020 [US2] Add `generate_images`, `generate_text` and `generate_objections` form fields to `src/catalog_ai/api/routers/product_content.py`, all defaulting to absent-means-true, parsed through `resolve_parts` so all-off is refused as `nothing_requested` before any provider call
+- [X] T020 [US2] Add `generate_images`, `generate_text` and `generate_objections` form fields to `src/catalog_ai/api/routers/product_content.py`, all defaulting to absent-means-true, parsed through `resolve_parts` so all-off is refused as `nothing_requested` before any provider call
   - **Tests**: extend `tests/integration/test_product_content_endpoint.py` — absent switches behave exactly as before this feature; all three false returns `400 nothing_requested` as JSON with no provider call made
-- [ ] T021 [US2] Extend `generate_product_content` to honour `GenerationParts`: skip the facts call entirely when neither text nor objections is wanted, skip the description stream when text is off, and skip the image work when images are off
+- [X] T021 [US2] Extend `generate_product_content` to honour `GenerationParts`: skip the facts call entirely when neither text nor objections is wanted, skip the description stream when text is off, and skip the image work when images are off
   - **Tests**: extend `tests/unit/test_generate_product_content.py` — with text off no `titles` and no `description` are yielded and the facts call still runs for the objections; with both text and objections off no text provider call is made at all; with images off the image port is never touched
-- [ ] T022 [US2] Write `tests/e2e/test_product_images.py::test_each_part_can_be_switched_off` — three requests (images off, text off, objections off) each producing only the expected events, plus one asserting that a request sending no switches at all still produces exactly the version 1.0 event sequence
+- [X] T022 [US2] Write `tests/e2e/test_product_images.py::test_each_part_can_be_switched_off` — three requests (images off, text off, objections off) each producing only the expected events, plus one asserting that a request sending no switches at all still produces exactly the version 1.0 event sequence
 
 **Checkpoint**: every combination of switches behaves. `make check` green.
 

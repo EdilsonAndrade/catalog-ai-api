@@ -62,7 +62,12 @@ rather than reordering. Unknown events MUST be ignored rather than treated as fa
 The image events were added in 1.1 and sit between `objections` and `done`, so a receiver written
 against 1.0 that ignores unknown events observes exactly the sequence 1.0 fixed. Events for parts
 that were switched off are **absent** rather than empty: a run with `generate_text=false` sends no
-`titles` and no `description`, and its first event is `dimensions`, `objections` or `image`.
+`titles` and no `description`, and its first event is `dimensions` — or `image`, when the objections
+were switched off too.
+
+`dimensions` follows the facts behind the run rather than `generate_text`, which § 1 scopes to the
+titles and the description together. It is therefore sent whenever either the text or the objections
+were asked for, and omitted only by a run that asked for neither.
 
 ### 2.2 `titles`
 

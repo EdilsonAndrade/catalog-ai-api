@@ -35,6 +35,7 @@ from catalog_ai.domain.product_content import (
 from catalog_ai.domain.product_image import (
     OUTPUT_MEDIA_TYPE,
     GeneratedImage,
+    GenerationParts,
     ImageKind,
     ImageSummary,
 )
@@ -623,3 +624,127 @@ class TestTheImagesInTheRun:
         image = next(payload for name, payload in events if name is EventName.IMAGE)
         assert isinstance(image, GeneratedImage)
         assert image.data == b"\xff\xd8\xff-jpeg"
+
+
+class TestEachPartCanBeSwitchedOff:
+    """T021: a part that was not asked for produces nothing and costs nothing.
+
+    "Costs nothing" is the half that matters and the half a test can get wrong: asserting only
+    that an event is absent would pass against a run that made the provider call and threw the
+    answer away. Every test here checks the call count as well as the events.
+    """
+
+    @staticmethod
+    async def _one_scene() -> AsyncIterator[GeneratedImage]:
+        yield GeneratedImage(
+            kind=ImageKind.SCENE,
+            position=0,
+            media_type=OUTPUT_MEDIA_TYPE,
+            data=b"\xff\xd8\xff-jpeg",
+        )
+
+    async def test_with_the_text_off_no_titles_and_no_description_are_yielded(self) -> None:
+        fake = FakeProductContentLlm()
+
+        events = await _drain(
+            generate_product_content(
+                fake, _photos(), "", parts=GenerationParts(text=False, images=False)
+            )
+        )
+        names = [name for name, _ in events]
+
+        assert EventName.TITLES not in names
+        assert EventName.DESCRIPTION not in names
+        # The description is its own provider call, so switching the text off has to save the
+        # call rather than discard its output.
+        assert fake.description_calls == 0
+
+    async def test_with_the_text_off_the_facts_call_still_runs_for_the_objections(self) -> None:
+        """FR-001: the parts are independent, and the objections come from the facts call."""
+        fake = FakeProductContentLlm()
+
+        events = await _drain(
+            generate_product_content(
+                fake, _photos(), "", parts=GenerationParts(text=False, images=False)
+            )
+        )
+        names = [name for name, _ in events]
+
+        assert fake.facts_calls == 1
+        assert EventName.OBJECTIONS in names
+        # `dimensions` follows the facts call rather than the text switch: contract 1.1 §1
+        # scopes `generate_text` to the titles and the description together.
+        assert names == [EventName.DIMENSIONS, EventName.OBJECTIONS, EventName.DONE]
+
+    async def test_with_the_objections_off_the_text_still_arrives(self) -> None:
+        fake = FakeProductContentLlm()
+
+        events = await _drain(
+            generate_product_content(
+                fake, _photos(), "", parts=GenerationParts(objections=False, images=False)
+            )
+        )
+        names = [name for name, _ in events]
+
+        assert EventName.OBJECTIONS not in names
+        assert names[0] is EventName.TITLES
+        assert EventName.DESCRIPTION in names
+        assert names[-1] is EventName.DONE
+
+    async def test_with_both_text_and_objections_off_no_text_call_is_made_at_all(self) -> None:
+        """The images-only run: the text provider is never touched, so it is never billed."""
+        fake = FakeProductContentLlm()
+
+        events = await _drain(
+            generate_product_content(
+                fake,
+                _photos(),
+                "",
+                parts=GenerationParts(text=False, objections=False),
+                images=self._one_scene(),
+                image_count=1,
+            )
+        )
+        names = [name for name, _ in events]
+
+        assert fake.calls == [], "an images-only run must not call the text provider"
+        assert names == [
+            EventName.IMAGE,
+            EventName.IMAGE_SUMMARY,
+            EventName.DONE,
+        ]
+
+    async def test_with_the_images_off_no_image_event_of_any_kind_is_produced(self) -> None:
+        """Not even the summary: a run that never asked has nothing to report a shortfall on."""
+        events = await _drain(
+            generate_product_content(
+                FakeProductContentLlm(), _photos(), "", parts=GenerationParts(images=False)
+            )
+        )
+        names = [name for name, _ in events]
+
+        assert EventName.IMAGE not in names
+        assert EventName.IMAGE_SUMMARY not in names
+
+        collapsed = [
+            name for index, name in enumerate(names) if index == 0 or names[index - 1] != name
+        ]
+        assert collapsed == list(RESULT_EVENT_ORDER)
+
+    async def test_omitting_the_parts_reproduces_contract_1_0_exactly(self) -> None:
+        """The compatibility promise at this layer: no `parts` means every part."""
+        with_default = await _drain(
+            generate_product_content(FakeProductContentLlm(), _photos(), "")
+        )
+        with_everything = await _drain(
+            generate_product_content(
+                FakeProductContentLlm(), _photos(), "", parts=GenerationParts()
+            )
+        )
+
+        assert [name for name, _ in with_default] == [name for name, _ in with_everything]
+
+    async def test_a_run_that_asks_for_nothing_cannot_be_constructed(self) -> None:
+        """FR-002 is structural: the refusal happens before this use case is ever reached."""
+        with pytest.raises(ValidationError):
+            GenerationParts(images=False, text=False, objections=False)

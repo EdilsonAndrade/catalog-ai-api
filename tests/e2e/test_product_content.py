@@ -30,6 +30,15 @@ from catalog_ai.infrastructure.settings import Settings
 from tests.fakes import DEFAULT_CHUNKS, FakeProductContentLlm
 
 ENDPOINT = "/v1/product-content"
+
+TEXT_ONLY = {"generate_images": "false"}
+"""Every test here is about the text pipeline, so it asks for the text and nothing else.
+
+Since contract 1.1 reads an absent `generate_images` as *true*, leaving it out would make each
+of these runs call the image provider too. The compatibility promise -- that a request sending
+no switches still carries the 1.0 text sequence -- is asserted in `test_product_images.py`,
+where it belongs, rather than ridden on by every test in this file.
+"""
 JPEG = b"\xff\xd8\xff\xe0" + b"\x00" * 128
 
 
@@ -60,7 +69,9 @@ def test_one_photo_and_no_note_streams_the_whole_result(
     fake = FakeProductContentLlm()
     client = make_client(make_settings(), content_llm=fake)
 
-    response = client.post(ENDPOINT, files=[("photos", ("frente.jpg", JPEG, "image/jpeg"))])
+    response = client.post(
+        ENDPOINT, files=[("photos", ("frente.jpg", JPEG, "image/jpeg"))], data=TEXT_ONLY
+    )
 
     assert response.status_code == 200
     assert response.headers["content-type"].startswith("text/event-stream")
@@ -88,7 +99,7 @@ def test_five_photos_and_a_note_naming_the_second_keep_their_order(
             ("photos", (f"foto-{index}.jpg", data, "image/jpeg"))
             for index, data in enumerate(photos)
         ],
-        data={"note": "A segunda foto tem uma trena do lado."},
+        data={"note": "A segunda foto tem uma trena do lado.", **TEXT_ONLY},
     )
 
     assert response.status_code == 200
@@ -127,7 +138,7 @@ def test_a_size_stated_in_the_note_arrives_as_a_prompt_measurement(
     response = client.post(
         ENDPOINT,
         files=[("photos", ("frente.jpg", JPEG, "image/jpeg"))],
-        data={"note": "Mede 30 x 20 x 12 cm."},
+        data={"note": "Mede 30 x 20 x 12 cm.", **TEXT_ONLY},
     )
 
     assert response.status_code == 200
@@ -156,7 +167,7 @@ def test_a_size_read_from_a_tape_measure_arrives_as_an_estimate(
             ("photos", ("frente.jpg", JPEG, "image/jpeg")),
             ("photos", ("trena.jpg", JPEG + b"\x01", "image/jpeg")),
         ],
-        data={"note": "A segunda foto tem uma trena do lado."},
+        data={"note": "A segunda foto tem uma trena do lado.", **TEXT_ONLY},
     )
 
     assert response.status_code == 200
@@ -174,7 +185,9 @@ def test_no_basis_for_a_size_arrives_as_unknown_with_every_measurement_null(
     unknown = Dimensions(source=DimensionSource.UNKNOWN)
     client = make_client(make_settings(), content_llm=FakeProductContentLlm(dimensions=unknown))
 
-    response = client.post(ENDPOINT, files=[("photos", ("frente.jpg", JPEG, "image/jpeg"))])
+    response = client.post(
+        ENDPOINT, files=[("photos", ("frente.jpg", JPEG, "image/jpeg"))], data=TEXT_ONLY
+    )
 
     assert response.status_code == 200
     dimensions = dict(_frames(response.text))[EventName.DIMENSIONS.value]
@@ -193,7 +206,9 @@ def test_the_titles_that_reach_the_seller_are_always_within_their_marketplace_li
     fake = FakeProductContentLlm(titles=("palavra " * 20, "palavra " * 40))
     client = make_client(make_settings(), content_llm=fake)
 
-    response = client.post(ENDPOINT, files=[("photos", ("frente.jpg", JPEG, "image/jpeg"))])
+    response = client.post(
+        ENDPOINT, files=[("photos", ("frente.jpg", JPEG, "image/jpeg"))], data=TEXT_ONLY
+    )
 
     assert response.status_code == 200
     titles = dict(_frames(response.text))[EventName.TITLES.value]
@@ -247,6 +262,7 @@ def test_five_photos_each_exactly_at_the_size_limit_are_accepted(
             ("photos", (f"foto-{index}.jpg", data, "image/jpeg"))
             for index, data in enumerate(at_the_limit)
         ],
+        data=TEXT_ONLY,
     )
 
     assert response.status_code == 200
@@ -271,7 +287,7 @@ def test_a_provider_failure_before_the_stream_reaches_the_seller_as_a_502(
     response = client.post(
         ENDPOINT,
         files=[("photos", ("frente.jpg", JPEG, "image/jpeg"))],
-        data={"note": "Suporte de headset preto fosco."},
+        data={"note": "Suporte de headset preto fosco.", **TEXT_ONLY},
     )
 
     assert response.status_code == 502
@@ -294,7 +310,9 @@ def test_a_provider_failure_after_the_titles_reaches_the_seller_as_an_error_even
     fake = FakeProductContentLlm(fail_after_chunks=1)
     client = make_client(make_settings(), content_llm=fake)
 
-    response = client.post(ENDPOINT, files=[("photos", ("frente.jpg", JPEG, "image/jpeg"))])
+    response = client.post(
+        ENDPOINT, files=[("photos", ("frente.jpg", JPEG, "image/jpeg"))], data=TEXT_ONLY
+    )
 
     assert response.status_code == 200
     frames = _frames(response.text)

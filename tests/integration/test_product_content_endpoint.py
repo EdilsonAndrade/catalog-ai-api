@@ -19,7 +19,11 @@ import pytest
 from fastapi import FastAPI
 
 from catalog_ai.api.app import create_app
-from catalog_ai.api.dependencies import get_product_content_llm, get_settings
+from catalog_ai.api.dependencies import (
+    get_product_content_llm,
+    get_product_image_llm,
+    get_settings,
+)
 from catalog_ai.application.errors import SAFE_FAILURE_MESSAGE
 from catalog_ai.domain.product_content import (
     MAX_PHOTO_BYTES,
@@ -35,6 +39,8 @@ from tests.fakes import (
     DEFAULT_SHORT_TITLE,
     PROVIDER_ERROR_TEXT,
     FakeProductContentLlm,
+    FakeProductImageLlm,
+    RaisingProductImageLlm,
 )
 
 pytestmark = pytest.mark.anyio
@@ -45,16 +51,32 @@ PDF = b"%PDF-1.4\n" + b"\x00" * 64
 
 ENDPOINT = "/v1/product-content"
 
+TEXT_ONLY = {"generate_images": "false"}
+"""Asks for the text alone, for tests whose subject is the text.
+
+Contract 1.1 reads an absent `generate_images` as *true*, so without this each of these runs
+would also call the image provider -- which the default stand-in refuses loudly. The switches
+themselves are exercised in `TestTheThreeSwitches`.
+"""
+
 
 @pytest.fixture
 def make_app() -> Iterator[Callable[..., FastAPI]]:
     """An app wired to a product-content stand-in, with settings that ignore any `.env`."""
 
-    def _make(llm: FakeProductContentLlm | None = None) -> FastAPI:
+    def _make(
+        llm: FakeProductContentLlm | None = None,
+        image_llm: FakeProductImageLlm | RaisingProductImageLlm | None = None,
+    ) -> FastAPI:
         settings = Settings(_env_file=None)
         app = create_app(settings=settings)
         app.dependency_overrides[get_settings] = lambda: settings
         app.dependency_overrides[get_product_content_llm] = lambda: llm or FakeProductContentLlm()
+        # Raising by default, for the same reason the unit fixtures do: a test that reaches a
+        # paid image provider should fail with a traceback naming the caller, not pass quietly.
+        app.dependency_overrides[get_product_image_llm] = lambda: (
+            image_llm or RaisingProductImageLlm()
+        )
         return app
 
     yield _make
@@ -119,7 +141,13 @@ async def test_a_photo_and_a_note_stream_the_five_results_in_order(
         response = await client.post(
             ENDPOINT,
             files=_photo_parts(JPEG),
-            data={"note": "Suporte de headset impresso em 3D, preto fosco."},
+            # Text only: this test is about the five results and their order. Contract 1.1
+            # reads an absent `generate_images` as true, so without this the run would call
+            # the image provider as well and the sequence would carry image events too.
+            data={
+                "note": "Suporte de headset impresso em 3D, preto fosco.",
+                "generate_images": "false",
+            },
         )
 
     assert response.status_code == 200
@@ -179,7 +207,7 @@ async def test_five_photos_reach_the_provider_in_the_order_they_were_sent(
         response = await client.post(
             ENDPOINT,
             files=_photo_parts(*photos),
-            data={"note": "A segunda foto tem uma trena do lado."},
+            data={"note": "A segunda foto tem uma trena do lado.", **TEXT_ONLY},
         )
 
     assert response.status_code == 200
@@ -194,7 +222,7 @@ async def test_a_request_with_no_note_sends_an_empty_note_to_the_provider(
     fake = FakeProductContentLlm()
 
     async with _client(make_app(fake)) as client:
-        response = await client.post(ENDPOINT, files=_photo_parts(JPEG))
+        response = await client.post(ENDPOINT, files=_photo_parts(JPEG), data=TEXT_ONLY)
 
     assert response.status_code == 200
     assert fake.notes == ["", ""]
@@ -207,7 +235,9 @@ async def test_a_png_is_accepted_on_its_bytes_whatever_the_part_claimed(
     """The declared type here is `image/jpeg` for a part whose bytes are PNG -- see the
     `unsupported_format` case, which is User Story 3. This one sends PNG honestly."""
     async with _client(make_app()) as client:
-        response = await client.post(ENDPOINT, files=[("photos", ("foto.png", PNG, "image/png"))])
+        response = await client.post(
+            ENDPOINT, files=[("photos", ("foto.png", PNG, "image/png"))], data=TEXT_ONLY
+        )
 
     assert response.status_code == 200
 
@@ -224,7 +254,7 @@ async def test_the_titles_arrive_before_the_description_has_finished(
 
     async with (
         _client(make_app(fake)) as client,
-        client.stream("POST", ENDPOINT, files=_photo_parts(JPEG)) as response,
+        client.stream("POST", ENDPOINT, files=_photo_parts(JPEG), data=TEXT_ONLY) as response,
     ):
         assert response.status_code == 200
         first = await _first_frame(response.aiter_text())
@@ -396,7 +426,7 @@ class TestProviderFailures:
         fake = FakeProductContentLlm(fail_before_facts=True)
 
         async with _client(make_app(fake)) as client:
-            response = await client.post(ENDPOINT, files=_photo_parts(JPEG))
+            response = await client.post(ENDPOINT, files=_photo_parts(JPEG), data=TEXT_ONLY)
 
         assert response.status_code == 502
         assert response.headers["content-type"].startswith("application/json")
@@ -415,7 +445,7 @@ class TestProviderFailures:
         fake = FakeProductContentLlm(fail_after_chunks=2)
 
         async with _client(make_app(fake)) as client:
-            response = await client.post(ENDPOINT, files=_photo_parts(JPEG))
+            response = await client.post(ENDPOINT, files=_photo_parts(JPEG), data=TEXT_ONLY)
 
         assert response.status_code == 200
         assert response.headers["content-type"].startswith("text/event-stream")
@@ -449,7 +479,7 @@ class TestProviderFailures:
         fake = FakeProductContentLlm(fail_after_chunks=0)
 
         async with _client(make_app(fake)) as client:
-            response = await client.post(ENDPOINT, files=_photo_parts(JPEG))
+            response = await client.post(ENDPOINT, files=_photo_parts(JPEG), data=TEXT_ONLY)
 
         assert response.status_code == 200
         names = [name for name, _ in await _collect(response)]
@@ -472,7 +502,7 @@ class TestProviderFailures:
         stream has to end by saying which it was.
         """
         async with _client(make_app(fake)) as client:
-            response = await client.post(ENDPOINT, files=_photo_parts(JPEG))
+            response = await client.post(ENDPOINT, files=_photo_parts(JPEG), data=TEXT_ONLY)
 
         if response.status_code != 200:
             # Refused before the stream opened, which is the other half of the agreement.
@@ -489,7 +519,7 @@ class TestProviderFailures:
         fake = FakeProductContentLlm(objection_counts=(2,))
 
         async with _client(make_app(fake)) as client:
-            response = await client.post(ENDPOINT, files=_photo_parts(JPEG))
+            response = await client.post(ENDPOINT, files=_photo_parts(JPEG), data=TEXT_ONLY)
 
         assert response.status_code == 502
         assert fake.facts_calls == 2
@@ -514,7 +544,7 @@ class TestNothingLeaksOutOfAFailure:
         fake = FakeProductContentLlm(fail_before_facts=True, failure_reason=PROVIDER_ERROR_TEXT)
 
         async with _client(make_app(fake)) as client:
-            response = await client.post(ENDPOINT, files=_photo_parts(JPEG))
+            response = await client.post(ENDPOINT, files=_photo_parts(JPEG), data=TEXT_ONLY)
 
         assert response.status_code == 502
         self._assert_nothing_leaked(response.text)
@@ -526,10 +556,172 @@ class TestNothingLeaksOutOfAFailure:
         fake = FakeProductContentLlm(fail_after_chunks=1, failure_reason=PROVIDER_ERROR_TEXT)
 
         async with _client(make_app(fake)) as client:
-            response = await client.post(ENDPOINT, files=_photo_parts(JPEG))
+            response = await client.post(ENDPOINT, files=_photo_parts(JPEG), data=TEXT_ONLY)
 
         assert response.status_code == 200
         self._assert_nothing_leaked(response.text)
 
         error = (await _collect(response))[-1][1]
         assert error["message"] == SAFE_FAILURE_MESSAGE
+
+
+class TestTheThreeSwitches:
+    """T020: `generate_images`, `generate_text` and `generate_objections` over real HTTP.
+
+    The switches are parsed by FastAPI from multipart form fields, which is exactly where a
+    boolean can go wrong -- "false" is a non-empty string, and a form field has no type. These
+    run through the real stack for that reason rather than against the use case.
+    """
+
+    @staticmethod
+    def _text_names(frames: list[tuple[str, dict[str, Any]]]) -> list[str]:
+        """The names a contract 1.0 receiver sees: image events are unknown to it, so ignored."""
+        known = {event.value for event in RESULT_EVENT_ORDER}
+        names = [name for name, _ in frames if name in known]
+        return [name for index, name in enumerate(names) if index == 0 or names[index - 1] != name]
+
+    async def test_absent_switches_still_carry_the_1_0_text_sequence(
+        self, make_app: Callable[..., FastAPI]
+    ) -> None:
+        """The compatibility promise: a 1.0 request reads as it always did.
+
+        Contract 1.1 reads every absent switch as *true*, so this run also produces images --
+        but a receiver that ignores unknown events sees precisely the sequence 1.0 fixed.
+        """
+        fake = FakeProductContentLlm()
+
+        async with _client(make_app(fake, FakeProductImageLlm())) as client:
+            # Deliberately bare: sending *no* switch at all is the whole subject here.
+            response = await client.post(ENDPOINT, files=_photo_parts(JPEG))
+
+        assert response.status_code == 200
+        frames = await _collect(response)
+
+        assert self._text_names(frames) == [event.value for event in RESULT_EVENT_ORDER]
+        assert [name for name, _ in frames][-1] == EventName.DONE.value
+        # And the images really were produced, which is what makes the filtering above the
+        # point of the test rather than an accident of nothing having been generated.
+        assert any(name == EventName.IMAGE.value for name, _ in frames)
+
+    async def test_all_three_switches_false_is_refused_before_any_provider_call(
+        self, make_app: Callable[..., FastAPI]
+    ) -> None:
+        """FR-002: a run that can produce nothing is refused plainly, and costs nothing."""
+        fake = FakeProductContentLlm()
+        images = FakeProductImageLlm()
+
+        async with _client(make_app(fake, images)) as client:
+            response = await client.post(
+                ENDPOINT,
+                files=_photo_parts(JPEG),
+                data={
+                    "generate_images": "false",
+                    "generate_text": "false",
+                    "generate_objections": "false",
+                },
+            )
+
+        assert response.status_code == STATUS_BY_ERROR_CODE[ErrorCode.NOTHING_REQUESTED] == 400
+        assert response.headers["content-type"].startswith("application/json")
+
+        body = response.json()
+        assert body["code"] == ErrorCode.NOTHING_REQUESTED.value
+        assert body["message"]
+        # The contract's refusal body carries no `status`: the status line already did.
+        assert "status" not in body
+
+        assert fake.calls == [], "a refused request must not reach the text provider"
+        assert images.attempts == [], "a refused request must not reach the image provider"
+
+    async def test_switching_the_images_off_produces_no_image_event(
+        self, make_app: Callable[..., FastAPI]
+    ) -> None:
+        """And it reaches the image provider not at all, rather than discarding its work."""
+        images = FakeProductImageLlm()
+
+        async with _client(make_app(FakeProductContentLlm(), images)) as client:
+            response = await client.post(
+                ENDPOINT, files=_photo_parts(JPEG), data={"generate_images": "false"}
+            )
+
+        assert response.status_code == 200
+        names = [name for name, _ in await _collect(response)]
+
+        assert EventName.IMAGE.value not in names
+        assert EventName.IMAGE_SUMMARY.value not in names
+        assert images.attempts == []
+
+    async def test_switching_the_text_off_produces_no_titles_and_no_description(
+        self, make_app: Callable[..., FastAPI]
+    ) -> None:
+        fake = FakeProductContentLlm()
+
+        async with _client(make_app(fake, FakeProductImageLlm())) as client:
+            response = await client.post(
+                ENDPOINT,
+                files=_photo_parts(JPEG),
+                data={"generate_text": "false", "generate_images": "false"},
+            )
+
+        assert response.status_code == 200
+        names = [name for name, _ in await _collect(response)]
+
+        assert EventName.TITLES.value not in names
+        assert EventName.DESCRIPTION.value not in names
+        assert names[0] == EventName.DIMENSIONS.value
+        assert fake.description_calls == 0
+
+    async def test_an_images_only_run_never_calls_the_text_provider(
+        self, make_app: Callable[..., FastAPI]
+    ) -> None:
+        fake = FakeProductContentLlm()
+
+        async with _client(make_app(fake, FakeProductImageLlm())) as client:
+            response = await client.post(
+                ENDPOINT,
+                files=_photo_parts(JPEG),
+                data={"generate_text": "false", "generate_objections": "false"},
+            )
+
+        assert response.status_code == 200
+        names = [name for name, _ in await _collect(response)]
+
+        assert fake.calls == []
+        assert set(names) == {
+            EventName.IMAGE.value,
+            EventName.IMAGE_SUMMARY.value,
+            EventName.DONE.value,
+        }
+        assert names[-1] == EventName.DONE.value
+
+    @pytest.mark.parametrize("sent", ["true", "True", "1", "on", "yes"])
+    async def test_the_truthy_spellings_a_form_can_send_all_mean_yes(
+        self, make_app: Callable[..., FastAPI], sent: str
+    ) -> None:
+        """A form field is a string; these are the spellings a browser or curl actually sends."""
+        images = FakeProductImageLlm()
+
+        async with _client(make_app(FakeProductContentLlm(), images)) as client:
+            response = await client.post(
+                ENDPOINT, files=_photo_parts(JPEG), data={"generate_images": sent}
+            )
+
+        assert response.status_code == 200
+        names = [name for name, _ in await _collect(response)]
+        assert EventName.IMAGE.value in names
+
+    @pytest.mark.parametrize("sent", ["false", "False", "0", "off", "no"])
+    async def test_the_falsy_spellings_a_form_can_send_all_mean_no(
+        self, make_app: Callable[..., FastAPI], sent: str
+    ) -> None:
+        images = FakeProductImageLlm()
+
+        async with _client(make_app(FakeProductContentLlm(), images)) as client:
+            response = await client.post(
+                ENDPOINT, files=_photo_parts(JPEG), data={"generate_images": sent}
+            )
+
+        assert response.status_code == 200
+        names = [name for name, _ in await _collect(response)]
+        assert EventName.IMAGE.value not in names
+        assert images.attempts == []

@@ -33,6 +33,7 @@ from catalog_ai.domain.product_content import (
 )
 from catalog_ai.domain.product_image import (
     GeneratedImage,
+    GenerationParts,
     ImageEventPayload,
     ImageKind,
     ImageSummary,
@@ -53,27 +54,41 @@ async def generate_product_content(
     photos: Sequence[Photo],
     note: str,
     *,
+    parts: GenerationParts | None = None,
     images: AsyncIterator[GeneratedImage] | None = None,
     image_count: int = 0,
 ) -> AsyncIterator[ProductContentEvent]:
-    """Produce a run's results in the contract's fixed order.
+    """Produce a run's results in the contract's fixed order, for the parts that were asked for.
 
     The order is the agreement, and each step is here for a reason the contract states:
 
-    1. the facts call returns the titles, the dimensions and the objections together;
+    1. the facts call returns the titles, the dimensions and the objections together, so it is
+       made when either the text or the objections are wanted, and skipped entirely when
+       neither is (FR-001);
     2. the titles are cut to their marketplace limits and yielded **first**, so the panel can
        show them while the description is still being written (FR-004);
     3. each piece of the description is yielded as the provider produces it (FR-005);
     4. the dimensions and the objections follow, from the facts already in hand;
-    5. the images, when any were asked for, follow the five text results and precede `done`,
+    5. the images, when any were asked for, follow the text results and precede `done`,
        each yielded as it finishes, closed by a summary of what arrived (contract 1.1 §2.1);
     6. `done` is yielded once, last, and only here -- its arrival is the only signal that the
        run finished (FR-006).
 
+    A part that was switched off produces **no** event rather than an empty one, so a run with
+    `text=False` sends no `titles` and no `description` at all. `dimensions` follows the facts
+    call rather than the text switch: contract 1.1 §1 scopes `generate_text` to "the titles and
+    the description together", so asking only for the objections still yields the dimensions,
+    and only a run wanting neither text nor objections omits them.
+
+    `parts` defaults to everything, which is what a request sending no switches means, so an
+    omitted argument reproduces contract 1.0 exactly.
+
     `images` is an already-constructed async generator or `None`. Async generators do not start
     until first iterated, so passing one in costs nothing until the run reaches step 5 -- which
     is what lets the caller build it without deciding when it runs. `None` means images were not
-    asked for, and then no image event of any kind is produced, not even a summary.
+    asked for, and then no image event of any kind is produced, not even a summary. It is the
+    only signal this generator reads about images: `parts.images` is the caller's decision, and
+    passing the generator is that decision made concrete.
 
     `note` is always a `str`: the API layer collapses absent and empty to `""`, because the
     contract says the two are equivalent.
@@ -84,34 +99,54 @@ async def generate_product_content(
             response or an `error` event depends only on whether the stream had opened, which
             is the API layer's decision and not this generator's.
     """
+    wanted = parts if parts is not None else GenerationParts()
     started = time.monotonic()
     logger.info(
-        "product content run starting: photos=%d, bytes=%d, note_length=%d",
+        "product content run starting: photos=%d, bytes=%d, note_length=%d, "
+        "text=%s, objections=%s, images=%s",
         len(photos),
         sum(len(photo.data) for photo in photos),
         # The note's *length*, never its text (FR-024). What the seller wrote about their own
         # product is theirs, and a log is read by more people than a response body is.
         len(note),
+        wanted.text,
+        wanted.objections,
+        wanted.images,
     )
 
+    chunks = 0
+    facts: ProductFacts | None = None
+
     try:
-        facts = await _draft_facts(llm, photos, note, started)
+        # Skipped outright when neither the text nor the objections are wanted: the cheapest
+        # provider call is the one not made, and an images-only run should not pay for one.
+        if wanted.needs_facts:
+            facts = await _draft_facts(llm, photos, note, started)
 
-        # The only place this feature builds a `Titles`. `fit_titles` is what makes an
-        # over-long title impossible to emit: the model's answer is a `DraftTitles` until
-        # this has run.
-        titles = fit_titles(facts.titles)
-        yield EventName.TITLES, titles
+            if wanted.text:
+                # The only place this feature builds a `Titles`. `fit_titles` is what makes an
+                # over-long title impossible to emit: the model's answer is a `DraftTitles`
+                # until this has run.
+                titles = fit_titles(facts.titles)
+                yield EventName.TITLES, titles
 
-        chunks = 0
-        async for chunk in _description_within_the_run_budget(llm, photos, note, titles, started):
-            chunks += 1
-            yield EventName.DESCRIPTION, DescriptionChunk(chunk=chunk)
+                # The description is a second provider call, so switching the text off saves
+                # the call rather than merely dropping what it returns.
+                async for chunk in _description_within_the_run_budget(
+                    llm, photos, note, titles, started
+                ):
+                    chunks += 1
+                    yield EventName.DESCRIPTION, DescriptionChunk(chunk=chunk)
 
-        yield EventName.DIMENSIONS, facts.dimensions
-        yield EventName.OBJECTIONS, Objections(items=facts.objections)
+            # Tied to the facts call, not to the text switch: contract 1.1 §1 scopes
+            # `generate_text` to the titles and the description, so a run asking only for the
+            # objections still reports the dimensions it already has in hand.
+            yield EventName.DIMENSIONS, facts.dimensions
 
-        # The images come after the five text results and before `done` (contract 1.1 §2.1), so
+            if wanted.objections:
+                yield EventName.OBJECTIONS, Objections(items=facts.objections)
+
+        # The images come after the text results and before `done` (contract 1.1 §2.1), so
         # a receiver written against version 1.0 that ignores unknown events observes exactly
         # the sequence it was built for.
         if images is not None:
@@ -132,8 +167,10 @@ async def generate_product_content(
         "product content run finished in %.2fs: chunks=%d, dimension_source=%s, objections=%d",
         time.monotonic() - started,
         chunks,
-        facts.dimensions.source.value,
-        len(facts.objections),
+        # "skipped" rather than a missing field: a run that never called for the facts is a
+        # different thing from one that called and learned nothing, and the log should say so.
+        facts.dimensions.source.value if facts is not None else "skipped",
+        len(facts.objections) if facts is not None else 0,
     )
 
 
