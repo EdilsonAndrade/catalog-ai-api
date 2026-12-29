@@ -9,8 +9,9 @@ from typing import Annotated
 
 from fastapi import Depends
 
-from catalog_ai.application.ports import LlmPort, ProductContentLlmPort
+from catalog_ai.application.ports import LlmPort, ProductContentLlmPort, ProductImageLlmPort
 from catalog_ai.infrastructure.anthropic_llm import AnthropicLlm
+from catalog_ai.infrastructure.gemini_images import GeminiImages
 from catalog_ai.infrastructure.settings import Settings
 
 
@@ -42,6 +43,19 @@ def get_product_content_llm(
     return AnthropicLlm(settings)
 
 
+def get_product_image_llm(
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> ProductImageLlmPort:
+    """Bind the Gemini adapter to the image port.
+
+    A *second provider*, not a second adapter for the first one: Claude produces no images. The
+    adapter builds its SDK client lazily, so constructing this with no credential configured
+    costs nothing and fails only if something actually asks for an image (FR-028).
+    """
+    return GeminiImages(settings)
+
+
 SettingsDep = Annotated[Settings, Depends(get_settings)]
 LlmDep = Annotated[LlmPort, Depends(get_llm)]
 ProductContentLlmDep = Annotated[ProductContentLlmPort, Depends(get_product_content_llm)]
+ProductImageLlmDep = Annotated[ProductImageLlmPort, Depends(get_product_image_llm)]

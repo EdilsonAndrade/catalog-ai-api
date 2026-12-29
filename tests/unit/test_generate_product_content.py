@@ -32,6 +32,12 @@ from catalog_ai.domain.product_content import (
     Photo,
     Titles,
 )
+from catalog_ai.domain.product_image import (
+    OUTPUT_MEDIA_TYPE,
+    GeneratedImage,
+    ImageKind,
+    ImageSummary,
+)
 from tests.fakes import DEFAULT_CHUNKS, FakeProductContentLlm
 
 pytestmark = pytest.mark.anyio
@@ -464,3 +470,156 @@ class TestWhatTheRunWritesToTheLog:
 
         log = "\n".join(record.getMessage() for record in caplog.records)
         assert "attempt 1 returned 2 objections" in log
+
+
+class TestTheImagesInTheRun:
+    """EDI-160: the images were added without disturbing what was already agreed.
+
+    The compatibility promise of contract 1.1 is the thing under test here: a receiver written
+    against 1.0 that ignores unknown events must still see exactly the 1.0 sequence. Everything
+    else about the images -- how they are produced, retried and normalised -- belongs to
+    `generate_product_images` and is tested there.
+    """
+
+    @staticmethod
+    async def _images(*kinds: ImageKind) -> AsyncIterator[GeneratedImage]:
+        for position, kind in enumerate(kinds):
+            yield GeneratedImage(
+                kind=kind,
+                position=position,
+                media_type=OUTPUT_MEDIA_TYPE,
+                data=b"\xff\xd8\xff-jpeg",
+            )
+
+    async def test_no_image_event_at_all_when_images_were_not_asked_for(self) -> None:
+        """The default path, and the one every existing storefront call takes."""
+        events = await _drain(generate_product_content(FakeProductContentLlm(), _photos(), ""))
+
+        names = [name for name, _ in events]
+        assert EventName.IMAGE not in names
+        assert EventName.IMAGE_SUMMARY not in names
+
+    async def test_the_images_sit_between_the_objections_and_done(self) -> None:
+        events = await _drain(
+            generate_product_content(
+                FakeProductContentLlm(),
+                _photos(),
+                "",
+                images=self._images(ImageKind.SCENE, ImageKind.SCENE, ImageKind.SCENE),
+                image_count=3,
+            )
+        )
+
+        names = [name for name, _ in events]
+        assert names.count(EventName.IMAGE) == 3
+        assert names.index(EventName.IMAGE) > names.index(EventName.OBJECTIONS)
+        assert names[-1] is EventName.DONE
+        assert names[-2] is EventName.IMAGE_SUMMARY
+
+    async def test_dropping_the_image_events_leaves_the_version_1_0_sequence(self) -> None:
+        """Stated as the identity it is: this is what "a 1.0 receiver keeps working" means."""
+        events = await _drain(
+            generate_product_content(
+                FakeProductContentLlm(),
+                _photos(),
+                "",
+                images=self._images(ImageKind.SCENE, ImageKind.SCENE, ImageKind.SCENE),
+                image_count=3,
+            )
+        )
+
+        names = [
+            name for name, _ in events if name not in {EventName.IMAGE, EventName.IMAGE_SUMMARY}
+        ]
+        collapsed = [
+            name for index, name in enumerate(names) if index == 0 or names[index - 1] != name
+        ]
+        assert tuple(collapsed) == RESULT_EVENT_ORDER
+
+    async def test_the_summary_states_a_full_set(self) -> None:
+        events = await _drain(
+            generate_product_content(
+                FakeProductContentLlm(),
+                _photos(),
+                "",
+                images=self._images(ImageKind.SCENE, ImageKind.SCENE, ImageKind.SCENE),
+                image_count=3,
+            )
+        )
+
+        summary = next(payload for name, payload in events if name is EventName.IMAGE_SUMMARY)
+        assert isinstance(summary, ImageSummary)
+        assert (summary.requested, summary.delivered, summary.measurement_included) == (
+            3,
+            3,
+            False,
+        )
+
+    async def test_a_short_set_is_stated_rather_than_returned_silently(self) -> None:
+        """FR-025a. Without the summary, five of nine looks exactly like a request for five."""
+        events = await _drain(
+            generate_product_content(
+                FakeProductContentLlm(),
+                _photos(),
+                "",
+                images=self._images(ImageKind.SCENE, ImageKind.SCENE),
+                image_count=3,
+            )
+        )
+
+        summary = next(payload for name, payload in events if name is EventName.IMAGE_SUMMARY)
+        assert isinstance(summary, ImageSummary)
+        assert (summary.requested, summary.delivered) == (3, 2)
+
+    async def test_an_empty_set_still_sends_a_summary(self) -> None:
+        """Nothing arrived, and the seller is told that rather than left with a silent run."""
+        events = await _drain(
+            generate_product_content(
+                FakeProductContentLlm(),
+                _photos(),
+                "",
+                images=self._images(),
+                image_count=3,
+            )
+        )
+
+        names = [name for name, _ in events]
+        assert names.count(EventName.IMAGE) == 0
+        summary = next(payload for name, payload in events if name is EventName.IMAGE_SUMMARY)
+        assert isinstance(summary, ImageSummary)
+        assert (summary.requested, summary.delivered) == (3, 0)
+
+    async def test_the_summary_reports_a_measurement_image_only_when_one_arrived(self) -> None:
+        """Read from what was delivered, so it cannot claim one that failed to be produced."""
+        events = await _drain(
+            generate_product_content(
+                FakeProductContentLlm(),
+                _photos(),
+                "",
+                images=self._images(ImageKind.SCENE, ImageKind.SCENE, ImageKind.MEASUREMENT),
+                image_count=2,
+            )
+        )
+
+        summary = next(payload for name, payload in events if name is EventName.IMAGE_SUMMARY)
+        assert isinstance(summary, ImageSummary)
+        assert summary.measurement_included is True
+        # Two scenes were asked for and the measurement image rode on top: 3 delivered, which is
+        # the one case where `delivered` may legitimately exceed `requested`.
+        assert (summary.requested, summary.delivered) == (2, 3)
+
+    async def test_the_images_carry_raw_bytes_for_the_api_layer_to_encode(self) -> None:
+        """This layer never base64-encodes: transport belongs to `api/sse.py`."""
+        events = await _drain(
+            generate_product_content(
+                FakeProductContentLlm(),
+                _photos(),
+                "",
+                images=self._images(ImageKind.SCENE),
+                image_count=1,
+            )
+        )
+
+        image = next(payload for name, payload in events if name is EventName.IMAGE)
+        assert isinstance(image, GeneratedImage)
+        assert image.data == b"\xff\xd8\xff-jpeg"

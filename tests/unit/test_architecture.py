@@ -23,10 +23,33 @@ ALLOWED_LAYERS = {
 }
 
 #: Top-level modules the guarded layers must never import: a web framework, a provider SDK,
-#: or an I/O library. `fastapi.responses` is caught by `fastapi`.
+#: or an I/O library. `fastapi.responses` is caught by `fastapi`, `google.genai` by `google`,
+#: and `PIL.Image` by `PIL`.
 FORBIDDEN_TOP_LEVEL = frozenset(
-    {"fastapi", "starlette", "anthropic", "httpx", "requests", "os", "pathlib"}
+    {
+        "fastapi",
+        "starlette",
+        "anthropic",
+        "httpx",
+        "requests",
+        "os",
+        "pathlib",
+        # EDI-160's two new dependencies. The image provider and the image library are
+        # infrastructure, and the rules about how many images a run produces must stay
+        # testable without either of them installed.
+        "google",
+        "PIL",
+    }
 )
+
+#: Third-party modules that may be imported by exactly one module each. A dependency with one
+#: import site can be replaced by editing one file; one that has leaked across the codebase
+#: cannot, which is what Principle I's "external services behind a port" is protecting against.
+SINGLE_IMPORT_SITE = {
+    "anthropic": "infrastructure/anthropic_llm.py",
+    "google": "infrastructure/gemini_images.py",
+    "PIL": "infrastructure/image_pipeline.py",
+}
 
 
 def _imported_names(source: Path) -> Iterator[tuple[int, str]]:
@@ -72,3 +95,30 @@ def test_inward_layers_import_nothing_forbidden() -> None:
             ]
 
     assert not violations, "Dependencies must point inward only:\n  " + "\n  ".join(violations)
+
+
+def test_each_provider_dependency_has_exactly_one_import_site() -> None:
+    """EDI-160: a dependency reached from one file can be swapped by editing that file.
+
+    The feature adds two third-party dependencies, and the plan's whole fallback position -- if
+    Gemini turns out to drift on the product, change the provider behind the port -- rests on
+    there being exactly one place that knows about it. Pillow is the same story for the image
+    work. A second import site anywhere would quietly cost us that, and nothing else in the
+    suite would notice.
+    """
+    offenders: list[str] = []
+
+    for module, expected_site in SINGLE_IMPORT_SITE.items():
+        sites = sorted(
+            source.relative_to(PACKAGE_ROOT).as_posix()
+            for source in PACKAGE_ROOT.rglob("*.py")
+            if any(name.split(".")[0] == module for _, name in _imported_names(source))
+        )
+        if sites != [expected_site]:
+            offenders.append(
+                f"{module} imported by {sites or ['nothing']}, expected [{expected_site}]"
+            )
+
+    assert not offenders, "Each provider dependency gets one import site:\n  " + "\n  ".join(
+        offenders
+    )

@@ -16,13 +16,18 @@ from typing import Annotated
 from fastapi import APIRouter, File, Form, Response, UploadFile
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from catalog_ai.api.dependencies import ProductContentLlmDep
+from catalog_ai.api.dependencies import (
+    ProductContentLlmDep,
+    ProductImageLlmDep,
+    SettingsDep,
+)
 from catalog_ai.api.sse import encode_event
 from catalog_ai.application.errors import ProviderFailure
 from catalog_ai.application.use_cases.generate_product_content import (
     ProductContentEvent,
     generate_product_content,
 )
+from catalog_ai.application.use_cases.generate_product_images import generate_product_images
 from catalog_ai.domain.product_content import (
     STATUS_BY_ERROR_CODE,
     EventName,
@@ -30,6 +35,8 @@ from catalog_ai.domain.product_content import (
     RequestRejected,
     validate_photos,
 )
+from catalog_ai.domain.product_image import ImageRequest, resolve_scene_count
+from catalog_ai.infrastructure.image_pipeline import normalise
 
 router = APIRouter(prefix="/v1", tags=["product-content"])
 
@@ -48,8 +55,11 @@ STREAM_HEADERS = {
 )
 async def create_product_content(
     llm: ProductContentLlmDep,
+    image_llm: ProductImageLlmDep,
+    settings: SettingsDep,
     photos: Annotated[list[UploadFile] | None, File()] = None,
     note: Annotated[str | None, Form()] = None,
+    generate_images: Annotated[bool, Form()] = False,
 ) -> Response:
     """Stream the five results for one to five photos and an optional note.
 
@@ -72,7 +82,33 @@ async def create_product_content(
         # No provider call has been made, and none will be: a bad request costs nothing.
         return _refusal(rejected.error)
 
-    events = generate_product_content(llm, validated, (note or "").strip())
+    cleaned_note = (note or "").strip()
+
+    # Phase B of EDI-160 defaults `generate_images` to *false*, while contract 1.1 says absent
+    # means true. The flip belongs with the other two switches, which arrive together in T020:
+    # turning images on by default before `generate_text` and `generate_objections` exist would
+    # make every existing caller pay for images it never asked for and cannot switch off.
+    images = None
+    scene_count = 0
+    if generate_images:
+        scene_count = resolve_scene_count(None)
+        # An async generator does not start until it is first iterated, so building it here
+        # costs nothing; the run reaches it only after the five text results.
+        images = generate_product_images(
+            image_llm,
+            validated,
+            ImageRequest(scene_count=scene_count, scene_instruction=cleaned_note),
+            normalise=normalise,
+            concurrency=settings.image_concurrency,
+        )
+
+    events = generate_product_content(
+        llm,
+        validated,
+        cleaned_note,
+        images=images,
+        image_count=scene_count,
+    )
 
     try:
         # The one pull that decides the status line. A failure here is still negotiable; the

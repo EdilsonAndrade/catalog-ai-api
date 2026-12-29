@@ -31,17 +31,30 @@ from catalog_ai.domain.product_content import (
     Titles,
     fit_titles,
 )
+from catalog_ai.domain.product_image import (
+    GeneratedImage,
+    ImageEventPayload,
+    ImageKind,
+    ImageSummary,
+)
 
 logger = logging.getLogger(__name__)
 
-ProductContentEvent = tuple[EventName, EventPayload]
-"""One result, named. The API layer renders it; the use case decides what and when."""
+ProductContentEvent = tuple[EventName, EventPayload | ImageEventPayload]
+"""One result, named. The API layer renders it; the use case decides what and when.
+
+The payload may be a `GeneratedImage`, which still holds raw bytes: base64 is wire format and is
+applied by `api/sse.py`. This layer never encodes anything for transport.
+"""
 
 
 async def generate_product_content(
     llm: ProductContentLlmPort,
     photos: Sequence[Photo],
     note: str,
+    *,
+    images: AsyncIterator[GeneratedImage] | None = None,
+    image_count: int = 0,
 ) -> AsyncIterator[ProductContentEvent]:
     """Produce a run's results in the contract's fixed order.
 
@@ -52,8 +65,15 @@ async def generate_product_content(
        show them while the description is still being written (FR-004);
     3. each piece of the description is yielded as the provider produces it (FR-005);
     4. the dimensions and the objections follow, from the facts already in hand;
-    5. `done` is yielded once, last, and only here -- its arrival is the only signal that the
+    5. the images, when any were asked for, follow the five text results and precede `done`,
+       each yielded as it finishes, closed by a summary of what arrived (contract 1.1 §2.1);
+    6. `done` is yielded once, last, and only here -- its arrival is the only signal that the
        run finished (FR-006).
+
+    `images` is an already-constructed async generator or `None`. Async generators do not start
+    until first iterated, so passing one in costs nothing until the run reaches step 5 -- which
+    is what lets the caller build it without deciding when it runs. `None` means images were not
+    asked for, and then no image event of any kind is produced, not even a summary.
 
     `note` is always a `str`: the API layer collapses absent and empty to `""`, because the
     contract says the two are equivalent.
@@ -90,6 +110,14 @@ async def generate_product_content(
 
         yield EventName.DIMENSIONS, facts.dimensions
         yield EventName.OBJECTIONS, Objections(items=facts.objections)
+
+        # The images come after the five text results and before `done` (contract 1.1 §2.1), so
+        # a receiver written against version 1.0 that ignores unknown events observes exactly
+        # the sequence it was built for.
+        if images is not None:
+            async for event in _image_events(images, image_count):
+                yield event
+
         yield EventName.DONE, Done()
     except ProviderFailure as failure:
         logger.warning(
@@ -223,3 +251,38 @@ async def _description_within_the_run_budget(
         yield piece
 
     logger.info("description call finished in %.2fs", time.monotonic() - call_started)
+
+
+async def _image_events(
+    images: AsyncIterator[GeneratedImage],
+    requested: int,
+) -> AsyncIterator[ProductContentEvent]:
+    """Each image as it finishes, then the summary that states what actually arrived.
+
+    The summary is always sent when images were asked for, including when none arrived. That is
+    the whole reason it exists (FR-025a): without it, a run that produced five of nine would be
+    indistinguishable from a run that asked for five, and the seller would never learn that four
+    failed.
+
+    `measurement_included` is read from what was delivered rather than from what was intended,
+    so it cannot claim a measurement image that failed to be produced.
+    """
+    delivered = 0
+    measurement_included = False
+
+    async for image in images:
+        delivered += 1
+        measurement_included = measurement_included or image.kind is ImageKind.MEASUREMENT
+        yield EventName.IMAGE, image
+
+    if delivered < requested:
+        logger.warning("image run delivered %d of %d requested images", delivered, requested)
+
+    yield (
+        EventName.IMAGE_SUMMARY,
+        ImageSummary(
+            requested=requested,
+            delivered=delivered,
+            measurement_included=measurement_included,
+        ),
+    )

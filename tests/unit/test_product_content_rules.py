@@ -11,15 +11,19 @@ from pydantic import ValidationError
 
 from catalog_ai.domain.product_content import (
     ACCEPTED_PHOTO_MEDIA_TYPES,
+    FULL_RESULT_EVENT_ORDER,
     LONG_TITLE_LIMIT,
     MAX_PHOTO_BYTES,
     MAX_PHOTOS,
+    PAYLOAD_BY_EVENT,
+    RESULT_EVENT_ORDER,
     SHORT_TITLE_LIMIT,
     STATUS_BY_ERROR_CODE,
     Dimensions,
     DimensionSource,
     DraftTitles,
     ErrorCode,
+    EventName,
     Objection,
     Objections,
     ProductContentError,
@@ -30,6 +34,7 @@ from catalog_ai.domain.product_content import (
     sniff_media_type,
     validate_photos,
 )
+from catalog_ai.domain.product_image import PAYLOAD_BY_EVENT_WITH_IMAGES
 
 
 def _objection(n: int = 1) -> dict[str, str]:
@@ -182,7 +187,26 @@ class TestProductContentError:
             ErrorCode.UNSUPPORTED_FORMAT: 400,
             ErrorCode.PHOTO_TOO_LARGE: 413,
             ErrorCode.PROVIDER_FAILED: 502,
+            # EDI-160, contract version 1.1.
+            ErrorCode.INVALID_IMAGE_COUNT: 400,
+            ErrorCode.NOTHING_REQUESTED: 400,
+            ErrorCode.IMAGE_PROVIDER_FAILED: 502,
         }
+
+    def test_no_code_is_left_without_a_status(self) -> None:
+        """A code added without a status would raise a KeyError while building the refusal —
+        at the moment of failing, which is the worst possible time to fail differently."""
+        assert set(STATUS_BY_ERROR_CODE) == set(ErrorCode)
+
+    def test_an_image_failure_is_a_distinct_code_from_a_text_failure(self) -> None:
+        """FR-026: the panel must be able to say the *images* failed while the text is good.
+
+        Both are 502s, so only the code distinguishes them — which is why they are two codes
+        and not one.
+        """
+        assert ErrorCode.IMAGE_PROVIDER_FAILED is not ErrorCode.PROVIDER_FAILED
+        assert STATUS_BY_ERROR_CODE[ErrorCode.IMAGE_PROVIDER_FAILED] == 502
+        assert STATUS_BY_ERROR_CODE[ErrorCode.PROVIDER_FAILED] == 502
 
     def test_an_unknown_code_is_rejected(self) -> None:
         with pytest.raises(ValidationError):
@@ -424,3 +448,47 @@ class TestValidatePhotos:
 
         assert raised.value.error.message
         assert raised.value.error.message[0].isupper()
+
+
+class TestEventOrderWithImages:
+    """EDI-160: the images were added without disturbing the agreement already in place.
+
+    The compatibility promise of contract 1.1 is that a receiver written against 1.0 keeps
+    reading the same sequence. These tests are what makes that a fact rather than an intention.
+    """
+
+    def test_the_version_1_0_order_is_untouched(self) -> None:
+        """If this ever changes, every storefront built against 1.0 breaks at once."""
+        assert RESULT_EVENT_ORDER == (
+            EventName.TITLES,
+            EventName.DESCRIPTION,
+            EventName.DIMENSIONS,
+            EventName.OBJECTIONS,
+            EventName.DONE,
+        )
+
+    def test_the_image_events_sit_between_objections_and_done(self) -> None:
+        """Last but for `done`, so a receiver that ignores them sees exactly the 1.0 order."""
+        assert FULL_RESULT_EVENT_ORDER.index(EventName.IMAGE) > FULL_RESULT_EVENT_ORDER.index(
+            EventName.OBJECTIONS
+        )
+        assert FULL_RESULT_EVENT_ORDER.index(EventName.IMAGE_SUMMARY) == (
+            FULL_RESULT_EVENT_ORDER.index(EventName.IMAGE) + 1
+        )
+        assert FULL_RESULT_EVENT_ORDER[-1] is EventName.DONE
+
+    def test_dropping_the_image_events_gives_back_the_version_1_0_order(self) -> None:
+        """The compatibility promise, stated as the identity it actually is."""
+        without_images = tuple(
+            name
+            for name in FULL_RESULT_EVENT_ORDER
+            if name not in {EventName.IMAGE, EventName.IMAGE_SUMMARY}
+        )
+
+        assert without_images == RESULT_EVENT_ORDER
+
+    def test_every_event_has_a_payload_model(self) -> None:
+        """Including the two new ones, so the contract-example test can validate them."""
+        combined = {**PAYLOAD_BY_EVENT, **PAYLOAD_BY_EVENT_WITH_IMAGES}
+
+        assert set(combined) == set(EventName)

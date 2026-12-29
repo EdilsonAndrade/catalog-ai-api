@@ -34,3 +34,28 @@ class ProviderFailure(Exception):
         super().__init__(message)
         self.reason = reason
         self.message = message
+
+
+SAFE_IMAGE_FAILURE_MESSAGE = (
+    "A geração das imagens falhou. O texto gerado continua válido e pode ser aplicado."
+)
+"""The message an image failure shows the seller.
+
+Says which part failed and, just as importantly, what *survived*. FR-024 and FR-026: an image
+failure must not read like the whole run collapsed, because the titles and the description the
+seller can already see on screen are still theirs to apply.
+"""
+
+
+class ImageProviderFailure(ProviderFailure):
+    """The image provider failed, timed out, or answered without a usable image.
+
+    A subclass rather than a flag on `ProviderFailure`, so that `except ProviderFailure` in the
+    existing text paths still catches it while `failure.code` carries the distinction the panel
+    needs. Maps to `ErrorCode.IMAGE_PROVIDER_FAILED` and status 502.
+    """
+
+    code = ErrorCode.IMAGE_PROVIDER_FAILED
+
+    def __init__(self, reason: str, *, message: str = SAFE_IMAGE_FAILURE_MESSAGE) -> None:
+        super().__init__(reason, message=message)

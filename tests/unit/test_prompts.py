@@ -16,7 +16,9 @@ import pytest
 from catalog_ai.infrastructure.prompts import (
     DESCRIPTION_PROMPT,
     FACTS_PROMPT,
+    MEASURE_IMAGE_PROMPT,
     PROMPTS_DIR,
+    SCENE_IMAGE_PROMPT,
     PromptNotFound,
     load_prompt,
 )
@@ -28,7 +30,10 @@ def _clear_prompt_cache() -> None:
     load_prompt.cache_clear()
 
 
-@pytest.mark.parametrize("name", [FACTS_PROMPT, DESCRIPTION_PROMPT])
+@pytest.mark.parametrize(
+    "name",
+    [FACTS_PROMPT, DESCRIPTION_PROMPT, SCENE_IMAGE_PROMPT, MEASURE_IMAGE_PROMPT],
+)
 def test_each_real_prompt_loads_as_non_empty_text(name: str) -> None:
     text = load_prompt(name)
 
@@ -72,3 +77,35 @@ def test_the_loader_reads_each_file_from_disk_only_once(monkeypatch: pytest.Monk
 
     assert first == second
     assert reads == [f"{FACTS_PROMPT}.md"]
+
+
+@pytest.mark.parametrize("name", [SCENE_IMAGE_PROMPT, MEASURE_IMAGE_PROMPT])
+def test_each_image_prompt_carries_the_fidelity_rule(name: str) -> None:
+    """EDI-160: the one rule the whole feature rests on must be *in the file*.
+
+    FR-008 to FR-010 are not enforceable in code -- nothing here can verify that a returned
+    image preserved the product. The instruction is the only mechanism, which makes its presence
+    in the prompt file a thing worth asserting: a merge that drops the paragraph would otherwise
+    be invisible until a seller published a recoloured product.
+    """
+    text = load_prompt(name).lower()
+
+    # The product is not to be altered, and only the surroundings may change.
+    assert "não altere o produto" in text
+    # Nothing written on the image: a model-written measurement is the defect FR-041 forbids.
+    assert "sem texto" in text or "não escreva nada na imagem" in text
+    # Square, because the contract promises a square image and the crop should not have to save it.
+    assert "1:1" in text
+
+
+def test_the_measurement_prompt_forbids_every_invented_scale_reference() -> None:
+    """FR-042: a tape measure or an everyday object in shot would be a fabricated measurement.
+
+    The figures are drawn afterwards from the size actually established, so anything in the
+    photograph that implies a size is a second, unverified claim about the same product.
+    """
+    text = load_prompt(MEASURE_IMAGE_PROMPT).lower()
+
+    for forbidden in ("trena", "régua", "fita métrica", "moeda", "mão"):
+        assert forbidden in text, f"the prompt should name {forbidden!r} as forbidden"
+    assert "sem objeto de comparação" in text

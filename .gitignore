@@ -23,3 +23,8 @@ Thumbs.db
 *.swp
 .idea/
 .vscode/
+
+# Local output from manual image runs (quickstart step 3) -- may contain real
+# product photos and generated images; never commit these.
+run*.txt
+saida*/

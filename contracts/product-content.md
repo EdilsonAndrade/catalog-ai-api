@@ -1,6 +1,6 @@
 # Product content API contract
 
-**Version**: 1.0 | **Date**: 2026-12-28 | **Feature**: EDI-158
+**Version**: 1.1 | **Date**: 2026-12-29 | **Features**: EDI-158 (1.0), EDI-160 (1.1)
 
 This file is the agreement between the storefront (`voxelasduo-app`) and this AI service
 (`voxelasduo-api`) for generating draft product content from photos and a seller's note. Both sides
@@ -22,6 +22,10 @@ Content-Type: multipart/form-data
 |---|---|---|---|
 | `photos` | 1–5 times | yes | Media type `image/jpeg`, `image/png` or `image/webp`. At most 5 MB (5,242,880 bytes) each |
 | `note` | once | no | Free text written by the seller. Absent and empty are equivalent |
+| `generate_images` | once | no | **1.1** — `true` or `false`. Absent means `true` |
+| `generate_text` | once | no | **1.1** — `true` or `false`. Absent means `true`. Covers the titles **and** the description together |
+| `generate_objections` | once | no | **1.1** — `true` or `false`. Absent means `true` |
+| `image_count` | once | no | **1.1** — integer 3–9. Absent means 3. Counts **scene** images; the measurement image is extra |
 
 **Photo order is significant.** The seller's note may refer to "the second photo", so the order the
 parts appear in is the order the service must reason about. Indexes on the wire are 0-based.
@@ -30,6 +34,10 @@ The storefront guarantees, before sending, that every photo is already in one of
 media types and within the size limit: HEIC/HEIF is converted to JPEG in the browser and every photo
 is scaled to a longest side of at most 1568 px. The service still validates, because the contract —
 not the caller — is what the service trusts.
+
+A part that is switched off produces no result of its kind; `done` still arrives. **At least one
+part must be switched on** — all three `false` is refused with `nothing_requested`. A request that
+sends none of the four 1.1 parts behaves exactly as it did under version 1.0.
 
 No authentication is defined by this version of the contract.
 
@@ -45,10 +53,16 @@ result as Server-Sent Events.
 The five event types always arrive in this order:
 
 ```text
-titles  →  description (one or more)  →  dimensions  →  objections  →  done
+titles  →  description (one or more)  →  dimensions  →  objections  →  image (zero or more)  →  image_summary  →  done
 ```
 
-A receiver that sees an event out of this order MUST treat the run as failed rather than reordering.
+A receiver that sees one of the five **text** events out of this order MUST treat the run as failed
+rather than reordering. Unknown events MUST be ignored rather than treated as failures.
+
+The image events were added in 1.1 and sit between `objections` and `done`, so a receiver written
+against 1.0 that ignores unknown events observes exactly the sequence 1.0 fixed. Events for parts
+that were switched off are **absent** rather than empty: a run with `generate_text=false` sends no
+`titles` and no `description`, and its first event is `dimensions`, `objections` or `image`.
 
 ### 2.2 `titles`
 
@@ -101,7 +115,42 @@ Sent once. Between three and five items, inclusive.
 | `items[].objection` | string | Non-empty — a concern a buyer is likely to raise |
 | `items[].answer` | string | Non-empty — a short answer to that concern |
 
-### 2.6 `done`
+### 2.6 `image` *(1.1)*
+
+Sent once per delivered image, **as each one completes**. Arrival order is therefore not request
+order; `position` carries the intended order and the receiver sorts by it.
+
+| Field | Type | Rule |
+|---|---|---|
+| `kind` | `"scene"` \| `"measurement"` | What the picture is |
+| `position` | integer | 0-based place in the set |
+| `media_type` | string | Always `image/jpeg` |
+| `data_base64` | string | The image, base64-encoded. Decoded, it is square, about 1200×1200, and **at most 1 MB (1,048,576 bytes)** |
+
+The product shown is the one in the uploaded photos, with its colour, shape, structure and
+proportions **unchanged**. Only the surroundings differ between scene images.
+
+At most one `measurement` image is sent in a run, and only when the product's size was established
+— the same condition under which `dimensions.source` is not `unknown`. Its drawn figures agree with
+the `dimensions` event of the same run. **Measurements are never invented**, in a picture any more
+than in a field.
+
+### 2.7 `image_summary` *(1.1)*
+
+Sent once, after the last `image` and before `done`, whenever images were requested. It exists so
+that a short set is always **stated** rather than silently returned.
+
+| Field | Type | Rule |
+|---|---|---|
+| `requested` | integer | Scene images asked for |
+| `delivered` | integer | Images actually delivered, the measurement image included |
+| `measurement_included` | boolean | Whether a measurement image was delivered |
+
+`delivered` may exceed `requested` by at most one, and only because of the measurement image. When
+`delivered` is lower than `requested`, some images failed after their retry; the ones that arrived
+are still valid and still usable.
+
+### 2.8 `done`
 
 Sent once, last, with an empty object as its data. **Its arrival is the only signal that the run
 finished.** A stream that ends without `done` and without an `error` is an incomplete run and MUST be
@@ -125,6 +174,9 @@ Everything that can be judged from the request itself is answered as an ordinary
 | 400 | `unsupported_format` | A photo is not JPEG, PNG or WebP |
 | 413 | `photo_too_large` | A photo exceeds 5 MB |
 | 502 | `provider_failed` | The AI provider failed before producing anything |
+| 400 | `invalid_image_count` | **1.1** — `image_count` is below 3 or above 9 |
+| 400 | `nothing_requested` | **1.1** — `generate_images`, `generate_text` and `generate_objections` are all `false` |
+| 502 | `image_provider_failed` | **1.1** — the image provider failed, or a time limit was passed, and no image could be delivered |
 
 Body:
 
@@ -148,6 +200,26 @@ delivered.
 | `photo_index` | integer \| null | As above |
 
 An `error` event **terminates the run**: no `done` follows it and no further results arrive.
+
+`image_provider_failed` is deliberately distinct from `provider_failed`: it means the **images**
+failed while the text results of the same run may be perfectly good. A receiver MUST keep, and MAY
+apply, the text results it already received after an `image_provider_failed` error. Because the
+image events come last, this almost always arrives as an `error` event rather than as an HTTP
+status — the stream is open by then. The two request-level 1.1 codes always arrive as a status,
+before any event.
+
+### 3.3 Time limits *(1.1)*
+
+Version 1.0's limits apply to the **text** and are unchanged: the titles within 30 seconds, the
+text run within 120 seconds. They are independent of the images, so a slow image never delays the
+titles.
+
+The images have their own: each image within 60 seconds, and the image part of the run within
+`45 + 40 × image_count` seconds — about 2 min 45 s for three images, 6 min 45 s for nine. Passing
+either ends the image part with `image_provider_failed`; the text results already sent stand.
+
+Each image that fails or times out is attempted **once** more. Whatever succeeded is then
+delivered, and `image_summary` states how many of the requested number arrived.
 
 ---
 
@@ -254,7 +326,88 @@ untouched.
 
 ---
 
-## 9. Changing this contract
+## 9. Example — images only *(1.1)*
+
+```http
+POST /v1/product-content HTTP/1.1
+Host: localhost:8000
+Content-Type: multipart/form-data; boundary=----limite
+
+------limite
+Content-Disposition: form-data; name="photos"; filename="frente.jpg"
+Content-Type: image/jpeg
+
+<bytes>
+------limite
+Content-Disposition: form-data; name="note"
+
+Suporte de headset preto fosco. Coloque numa mesa de madeira clara, com um monitor desfocado ao fundo.
+------limite
+Content-Disposition: form-data; name="generate_text"
+
+false
+------limite
+Content-Disposition: form-data; name="generate_objections"
+
+false
+------limite
+Content-Disposition: form-data; name="image_count"
+
+4
+------limite--
+```
+
+```text
+event: image
+data: {"kind":"scene","position":0,"media_type":"image/jpeg","data_base64":"/9j/4AAQSkZJRgABAQEA"}
+
+event: image
+data: {"kind":"scene","position":2,"media_type":"image/jpeg","data_base64":"/9j/4AAQSkZJRgABAQEA"}
+
+event: image
+data: {"kind":"scene","position":1,"media_type":"image/jpeg","data_base64":"/9j/4AAQSkZJRgABAQEA"}
+
+event: image
+data: {"kind":"scene","position":3,"media_type":"image/jpeg","data_base64":"/9j/4AAQSkZJRgABAQEA"}
+
+event: image_summary
+data: {"requested":4,"delivered":4,"measurement_included":false}
+
+event: done
+data: {}
+```
+
+`position` 2 arrived before `position` 1: images are sent as they complete, and the receiver orders
+them by `position`.
+
+---
+
+## 10. Example — a measurement image, and one scene lost *(1.1)*
+
+```text
+event: image
+data: {"kind":"scene","position":0,"media_type":"image/jpeg","data_base64":"/9j/4AAQSkZJRgABAQEA"}
+
+event: image
+data: {"kind":"scene","position":1,"media_type":"image/jpeg","data_base64":"/9j/4AAQSkZJRgABAQEA"}
+
+event: image
+data: {"kind":"measurement","position":3,"media_type":"image/jpeg","data_base64":"/9j/4AAQSkZJRgABAQEA"}
+
+event: image_summary
+data: {"requested":3,"delivered":3,"measurement_included":true}
+
+event: done
+data: {}
+```
+
+Three scene images were asked for, one failed after its retry, two arrived, and the measurement
+image was produced because the size was established. `delivered` is 3: two scenes plus the
+measurement image. The seller is told two of three scenes arrived; what arrived is theirs to use.
+
+---
+
+## 11. Changing this contract
 
 This file and `src/catalog_ai/domain/product_content.py` are kept in step by
 `tests/unit/test_contract_examples.py`, which parses the example streams above and validates them
