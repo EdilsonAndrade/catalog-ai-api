@@ -52,15 +52,89 @@ The client never talks to this service directly.
 
 ## Agents
 
-### 1. Listing copy from a product photo (first agent)
+### 1. Product content from photos — `POST /v1/product-content`
 
-Given a product photo, generate listing copy: title, description, key features /
-bullet points, and suggested tags or category.
+Given one to five photographs of a product and an optional note from the seller, stream back
+the draft of a marketplace listing: two titles, a description, the dimensions and the buyer
+objections worth answering.
 
-- **Input:** an image (URL or upload) plus optional hints — category, tone, language,
-  target marketplace.
-- **Output:** structured JSON, validated against a schema before it is returned.
-- **Notes:** the image is processed in-flight; this service does not keep a copy.
+The written agreement is [`contracts/product-content.md`](contracts/product-content.md). It is
+the contract the storefront parses against, and the examples in it are re-validated against the
+models in `src/catalog_ai/domain/product_content.py` on every test run, so the prose and the
+code cannot drift apart silently.
+
+#### The request
+
+`multipart/form-data`, with:
+
+| Part | Required | What it is |
+|------|----------|------------|
+| `photos` | yes | One to five image parts, each at most 5 MB. JPEG, PNG or WebP — decided by the bytes, never by the declared type. Order is significant: a note may say *"a segunda foto"*. |
+| `note` | no | A short line from the seller. Absent, empty and blank are the same thing. |
+
+```bash
+curl -N http://localhost:8000/v1/product-content \
+  -F photos=@frente.jpg \
+  -F photos=@trena.jpg \
+  --form-string 'note=A segunda foto tem uma trena do lado.'
+```
+
+#### The response
+
+`200 text/event-stream`, with the events always in this order:
+
+```text
+titles → description (repeats) → dimensions → objections → done
+```
+
+`titles` arrives before the description is finished, which is the whole reason the run is two
+model calls rather than one: the panel can show the titles while the prose is still being
+written. `done` carries nothing, and its arrival is the **only** signal that a run finished.
+
+| Event | Data |
+|-------|------|
+| `titles` | `short` (≤ 60 chars, Mercado Livre) and `long` (≤ 120, Shopee). Cut at the last whole word, never mid-word. |
+| `description` | `chunk` — one piece of prose. Join the chunks in arrival order; nothing goes between them. |
+| `dimensions` | `length_cm`, `width_cm`, `height_cm` and `source`. Either all three are present, or all three are `null` with `source: "unknown"` — never a half-filled set. |
+| `objections` | `items` — three to five `{objection, answer}` pairs. |
+| `done` | `{}` |
+| `error` | Replaces the tail of a run that failed after it had started. Carries `status`, and no `done` follows it. |
+
+`source` is one of `prompt` (the seller stated the size), `photo_estimate` (read from a
+reference object in shot) or `unknown`. A measurement is never invented to fill the shape.
+
+#### When it fails
+
+A failure judged **before** the stream opens is an ordinary JSON response, because the status
+line has not been sent yet:
+
+```json
+{"code":"too_many_photos","message":"Envie no máximo 5 fotos.","photo_index":null}
+```
+
+| Code | Status | Raised when |
+|------|--------|-------------|
+| `no_photo` | 400 | No `photos` part at all |
+| `too_many_photos` | 400 | More than five |
+| `unsupported_format` | 400 | The bytes are not JPEG/PNG/WebP, or contradict the declared type |
+| `photo_too_large` | 413 | A photo over 5 MB |
+| `provider_failed` | 502 | The model provider failed, timed out, or answered unreadably |
+
+`photo_index` is the zero-based position of the first offending photo, or `null` when no single
+photo is at fault.
+
+The same failure **after** the stream has opened cannot change the status line, so it travels as
+an `error` event carrying the status it would have been:
+
+```text
+event: error
+data: {"code":"provider_failed","status":502,"message":"A geração falhou. Tente de novo em alguns instantes.","photo_index":null}
+```
+
+A failure message never carries the provider's own words — no URL, no request id, no credential.
+Those go to the log; the seller sees one fixed sentence.
+
+A run is abandoned if the titles are not in hand within 30 s, or if the whole run passes 120 s.
 
 Further agents will be added here as they ship.
 
@@ -126,15 +200,33 @@ All configuration comes from the environment, or from a `.env` file (git-ignored
 make test
 ```
 
-Five tests across three levels, all of which pass with **no network access and no API key**.
-No test ever calls a live model: the provider is reached through a port that tests satisfy with
-a stand-in.
+Every test passes with **no network access and no API key**. No test in `make test` ever calls
+a live model: the provider is reached through a port that tests satisfy with a stand-in.
 
 | Level | What it covers |
 |-------|----------------|
-| `tests/unit/` | Settings resolution; the import guard that enforces the layering rule |
-| `tests/integration/` | The use case crossing the model-provider boundary through its port |
-| `tests/e2e/` | The `/health` journey; cross-origin behaviour |
+| `tests/unit/` | The business rules — title fitting, format sniffing, request validation, the event order, the objection retry, the SSE encoder; settings; the import guard that enforces the layering rule |
+| `tests/integration/` | The endpoint through a real HTTP round trip, and the Anthropic adapter against a stubbed SDK client |
+| `tests/e2e/` | One journey per user story through the HTTP API; the `/health` journey; cross-origin behaviour |
+| `tests/live/` | **Opt-in.** One real photograph through the real Claude API |
+
+#### The live test
+
+`tests/live/` is the one place that contacts the provider, and it is skipped unless asked for by
+name — a bare `uv run pytest` reports it as skipped and costs nothing.
+
+```bash
+RUN_LIVE_TESTS=1 uv run pytest tests/live -v
+```
+
+It needs a real credential in `.env` and a photograph: put a JPEG at `tests/live/photos/frente.jpg`,
+or point `LIVE_TEST_PHOTO` at one. Without either, it skips and says so. Photographs are not
+committed — they are binary, they belong to whoever took them, and they would be dead weight in
+every clone.
+
+It asserts shape and range only — the event order, the title limits, the objection count, the
+dimension source — never wording. A model is free to word the same product differently on two
+runs; it is not free to break the contract.
 
 ### Quality gates
 
@@ -156,7 +248,7 @@ src/catalog_ai/
 ├── infrastructure/  # adapters: model provider, settings, release metadata
 └── api/             # routers, wire schemas, and the single composition point
 prompts/             # versioned prompt files
-tests/{unit,integration,e2e}/
+tests/{unit,integration,e2e,live}/
 ```
 
 Dependencies point inward only. `domain` and `application` import no web framework, no provider
@@ -165,7 +257,8 @@ anyone remembering to check.
 
 ## Status
 
-Early, but running. The skeleton is in place: layered structure, environment-driven
-configuration, `GET /health`, a model-provider port with a Claude adapter behind it, and the
-quality gates green. No AI feature has shipped yet; the first one is listing copy from a product
-photo.
+Running, with its first AI feature shipped. The skeleton is in place — layered structure,
+environment-driven configuration, `GET /health`, a model-provider port with a Claude adapter
+behind it, and the quality gates green — and `POST /v1/product-content` runs on top of it,
+fulfilling [`contracts/product-content.md`](contracts/product-content.md) and feeding the
+storefront's seller panel.

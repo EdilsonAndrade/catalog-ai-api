@@ -6,19 +6,27 @@ arrive *before* the description is finished is a property of this generator, not
 endpoint, which is why it is tested at this level rather than only through the stream.
 """
 
+import logging
 from collections.abc import AsyncIterator
 
 import pytest
+from pydantic import ValidationError
 
+from catalog_ai.application.errors import SAFE_FAILURE_MESSAGE, ProviderFailure
 from catalog_ai.application.use_cases.generate_product_content import (
     ProductContentEvent,
     generate_product_content,
 )
 from catalog_ai.domain.product_content import (
+    LONG_TITLE_LIMIT,
+    MAX_OBJECTIONS,
+    MIN_OBJECTIONS,
     RESULT_EVENT_ORDER,
+    SHORT_TITLE_LIMIT,
     DescriptionChunk,
     Dimensions,
     DimensionSource,
+    ErrorCode,
     EventName,
     Objections,
     Photo,
@@ -143,3 +151,316 @@ async def test_the_titles_are_cut_to_their_limits_before_they_are_yielded() -> N
     assert len(payload.short) <= 60
     assert len(payload.long) <= 120
     assert not payload.short.endswith(" ")
+
+
+# --------------------------------------------------------------------------------------
+# User Story 2: what comes back is publishable. The dimension rules, the objection count,
+# and the title limits -- all asserted on what the generator actually emits.
+# --------------------------------------------------------------------------------------
+
+
+class TestTheDimensionRules:
+    """FR-012, FR-013: a measurement is reported with where it came from, or not at all."""
+
+    async def test_a_size_stated_in_the_note_is_reported_as_coming_from_the_prompt(self) -> None:
+        stated = Dimensions(length_cm=30, width_cm=20, height_cm=12, source=DimensionSource.PROMPT)
+        fake = FakeProductContentLlm(dimensions=stated)
+
+        events = dict(await _drain(generate_product_content(fake, _photos(), "30 x 20 x 12 cm")))
+
+        dimensions = events[EventName.DIMENSIONS]
+        assert isinstance(dimensions, Dimensions)
+        assert dimensions.source is DimensionSource.PROMPT
+        assert (dimensions.length_cm, dimensions.width_cm, dimensions.height_cm) == (30, 20, 12)
+
+    async def test_a_size_read_from_a_reference_object_is_reported_as_an_estimate(self) -> None:
+        estimated = Dimensions(
+            length_cm=20, width_cm=15, height_cm=10, source=DimensionSource.PHOTO_ESTIMATE
+        )
+        fake = FakeProductContentLlm(dimensions=estimated)
+
+        events = dict(
+            await _drain(generate_product_content(fake, _photos(2), "a trena está na segunda foto"))
+        )
+
+        dimensions = events[EventName.DIMENSIONS]
+        assert isinstance(dimensions, Dimensions)
+        assert dimensions.source is DimensionSource.PHOTO_ESTIMATE
+        assert all(
+            value is not None
+            for value in (dimensions.length_cm, dimensions.width_cm, dimensions.height_cm)
+        )
+
+    async def test_no_basis_for_a_size_is_reported_as_unknown_with_nothing_filled_in(self) -> None:
+        fake = FakeProductContentLlm(dimensions=Dimensions(source=DimensionSource.UNKNOWN))
+
+        events = dict(await _drain(generate_product_content(fake, _photos(), "")))
+
+        dimensions = events[EventName.DIMENSIONS]
+        assert isinstance(dimensions, Dimensions)
+        assert dimensions.source is DimensionSource.UNKNOWN
+        measurements = (dimensions.length_cm, dimensions.width_cm, dimensions.height_cm)
+        assert measurements == (None, None, None)
+
+    def test_a_half_filled_measurement_cannot_be_built_at_all(self) -> None:
+        """So a half-filled `dimensions` event is unreachable rather than merely unlikely.
+
+        The model answering this way is a provider failure, raised where the answer is parsed --
+        see `test_a_tool_input_that_breaks_the_domain_rules_is_a_provider_failure` in
+        tests/integration/test_anthropic_product_content.py. Here the point is narrower and
+        stronger: there is no value of `Dimensions` the use case could emit that is partly
+        filled, because the type refuses to exist.
+        """
+        with pytest.raises(ValidationError):
+            Dimensions(length_cm=20, source=DimensionSource.PHOTO_ESTIMATE)
+
+        with pytest.raises(ValidationError):
+            Dimensions(length_cm=20, width_cm=15, height_cm=10, source=DimensionSource.UNKNOWN)
+
+
+class TestTheObjectionCount:
+    """FR-015, FR-016: three to five, retried once, then the run fails."""
+
+    async def test_a_valid_count_is_answered_in_one_call(self) -> None:
+        for count in (MIN_OBJECTIONS, 4, MAX_OBJECTIONS):
+            fake = FakeProductContentLlm(objection_counts=(count,))
+
+            events = dict(await _drain(generate_product_content(fake, _photos(), "")))
+
+            objections = events[EventName.OBJECTIONS]
+            assert isinstance(objections, Objections)
+            assert len(objections.items) == count
+            assert fake.facts_calls == 1, f"a valid {count} must not be retried"
+
+    async def test_too_few_objections_are_asked_for_again_and_the_second_answer_is_used(
+        self,
+    ) -> None:
+        fake = FakeProductContentLlm(objection_counts=(2, 4))
+
+        events = dict(await _drain(generate_product_content(fake, _photos(), "")))
+
+        objections = events[EventName.OBJECTIONS]
+        assert isinstance(objections, Objections)
+        assert len(objections.items) == 4
+        assert fake.facts_calls == 2, "exactly one retry -- not none, and not two"
+
+    async def test_too_many_objections_are_asked_for_again_and_never_trimmed(self) -> None:
+        """Trimming to five would publish an answer the model did not give."""
+        fake = FakeProductContentLlm(objection_counts=(6, 3))
+
+        events = dict(await _drain(generate_product_content(fake, _photos(), "")))
+
+        objections = events[EventName.OBJECTIONS]
+        assert isinstance(objections, Objections)
+        assert len(objections.items) == 3
+        assert fake.facts_calls == 2
+
+    @pytest.mark.parametrize("count", [2, 6])
+    async def test_two_bad_answers_in_a_row_end_the_run_with_nothing_half_sent(
+        self, count: int
+    ) -> None:
+        """The retry is once. A second bad answer is a provider failure, not a third attempt."""
+        fake = FakeProductContentLlm(objection_counts=(count,))
+
+        collected: list[ProductContentEvent] = []
+        with pytest.raises(ProviderFailure):
+            async for event in generate_product_content(fake, _photos(), ""):
+                collected.append(event)
+
+        assert fake.facts_calls == 2, "tried twice, then gave up"
+        names = [name for name, _ in collected]
+        assert EventName.OBJECTIONS not in names
+        assert EventName.DONE not in names, "a failed run never claims to have finished"
+
+    async def test_the_failure_says_nothing_the_seller_should_not_read(self) -> None:
+        fake = FakeProductContentLlm(objection_counts=(2,))
+
+        with pytest.raises(ProviderFailure) as raised:
+            await _drain(generate_product_content(fake, _photos(), ""))
+
+        assert str(raised.value) == SAFE_FAILURE_MESSAGE
+        assert raised.value.code is ErrorCode.PROVIDER_FAILED
+        # The engineer's half still says what happened, for the log.
+        assert "2" in raised.value.reason
+
+
+class TestTheTitleLimits:
+    """FR-010, FR-011: the emitted titles are within 60/120 and end on a whole word."""
+
+    async def test_titles_well_over_their_limits_are_cut_to_fit(self) -> None:
+        """T029's case: a 95-character short title and a 200-character long one."""
+        short = (
+            "Suporte de headset impresso em 3D preto fosco com base antiderrapante "
+            "larga e encaixe universal"
+        )
+        long = (
+            "Suporte de headset em impressão 3D preto fosco com base antiderrapante larga, "
+            "encaixe universal aberto para fones gamer e de estúdio, acabamento liso sem "
+            "cantos vivos e apoio arredondado para os arcos"
+        )
+        assert len(short) == 95, "the case is only meaningful if the input really is over 60"
+        assert len(long) == 200
+
+        fake = FakeProductContentLlm(titles=(short, long))
+
+        name, payload = await anext(generate_product_content(fake, _photos(), ""))
+
+        assert name is EventName.TITLES
+        assert isinstance(payload, Titles)
+        assert len(payload.short) <= SHORT_TITLE_LIMIT
+        assert len(payload.long) <= LONG_TITLE_LIMIT
+
+        # Cut at a word boundary: every word kept is a whole word from the original.
+        assert short.startswith(payload.short)
+        assert long.startswith(payload.long)
+        assert short[len(payload.short) : len(payload.short) + 1] in ("", " ")
+        assert long[len(payload.long) : len(payload.long) + 1] in ("", " ")
+
+    async def test_an_emitted_title_is_never_empty_however_the_model_answered(self) -> None:
+        """One unbroken word is cut hard rather than emptied -- `Titles` refuses an empty one."""
+        fake = FakeProductContentLlm(titles=("a" * 90, "b" * 200))
+
+        name, payload = await anext(generate_product_content(fake, _photos(), ""))
+
+        assert name is EventName.TITLES
+        assert isinstance(payload, Titles)
+        assert len(payload.short) == SHORT_TITLE_LIMIT
+        assert len(payload.long) == LONG_TITLE_LIMIT
+
+
+# --------------------------------------------------------------------------------------
+# User Story 4: nothing spins forever, and nothing lies about having finished.
+# --------------------------------------------------------------------------------------
+
+USE_CASE = "catalog_ai.application.use_cases.generate_product_content"
+
+
+@pytest.fixture
+def impatient(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Both of FR-017's limits, in milliseconds instead of minutes.
+
+    Patched on the use case's own module, which is where the names it reads actually live.
+    A test that waited the real 30 and 120 seconds would be a test nobody runs.
+    """
+    monkeypatch.setattr(f"{USE_CASE}.FIRST_RESULT_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(f"{USE_CASE}.TOTAL_RUN_TIMEOUT_SECONDS", 0.05)
+
+
+class TestTheRunIsAbandonedWhenItStalls:
+    """FR-017: a provider that stops answering must not hold the seller indefinitely."""
+
+    async def test_a_stalled_facts_call_fails_before_a_single_event_is_yielded(
+        self, impatient: None
+    ) -> None:
+        """Pre-stream: the endpoint can still turn this into a 502 with no stream at all."""
+        fake = FakeProductContentLlm(stall_facts_seconds=5)
+
+        collected: list[ProductContentEvent] = []
+        with pytest.raises(ProviderFailure) as raised:
+            async for event in generate_product_content(fake, _photos(), ""):
+                collected.append(event)
+
+        assert collected == [], "nothing had been emitted, so nothing has to be taken back"
+        assert raised.value.code is ErrorCode.PROVIDER_FAILED
+        assert str(raised.value) == SAFE_FAILURE_MESSAGE
+        assert fake.description_calls == 0, "the second call was never started"
+
+    async def test_a_stalled_description_fails_after_the_titles_have_gone_out(
+        self, impatient: None
+    ) -> None:
+        """Mid-stream: the titles are already with the seller, so this becomes an `error` event.
+
+        The event itself is the API layer's doing -- see
+        `test_a_failure_after_two_chunks_arrives_as_an_error_event_and_ends_the_run` in
+        tests/integration/test_product_content_endpoint.py. What is asserted here is the half
+        this generator owns: the titles got out, and then the run gave up.
+        """
+        fake = FakeProductContentLlm(stall_description_seconds=5)
+
+        collected: list[ProductContentEvent] = []
+        with pytest.raises(ProviderFailure) as raised:
+            async for event in generate_product_content(fake, _photos(), ""):
+                collected.append(event)
+
+        names = [name for name, _ in collected]
+        assert names == [EventName.TITLES], "the titles made it out before the stall"
+        assert EventName.DONE not in names
+        assert str(raised.value) == SAFE_FAILURE_MESSAGE
+        assert "limit" in raised.value.reason
+
+    async def test_the_limits_do_not_fire_on_a_run_that_answers_promptly(
+        self, impatient: None
+    ) -> None:
+        """The guard above only means something if it leaves a working run alone."""
+        events = await _drain(generate_product_content(FakeProductContentLlm(), _photos(), ""))
+
+        assert [name for name, _ in events][-1] is EventName.DONE
+
+
+class TestWhatTheRunWritesToTheLog:
+    """FR-024: enough to trace a run, and nothing that belongs to the seller."""
+
+    SECRET_NOTE = "Comprei de um fornecedor em Sao Paulo por R$ 42, nao conte para ninguem"
+
+    async def test_a_successful_run_logs_its_summary(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        fake = FakeProductContentLlm(
+            dimensions=Dimensions(
+                length_cm=20, width_cm=15, height_cm=10, source=DimensionSource.PHOTO_ESTIMATE
+            ),
+            objection_counts=(4,),
+        )
+
+        with caplog.at_level(logging.INFO, logger=USE_CASE):
+            await _drain(generate_product_content(fake, _photos(2), "uma nota"))
+
+        log = "\n".join(record.getMessage() for record in caplog.records)
+        assert "photos=2" in log
+        assert "bytes=" in log
+        assert "note_length=8" in log
+        assert "dimension_source=photo_estimate" in log
+        assert "objections=4" in log
+        assert "finished" in log
+
+    async def test_the_note_the_seller_wrote_never_reaches_a_log_record(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Its length is operational; its text is the seller's own business."""
+        with caplog.at_level(logging.DEBUG):
+            events = generate_product_content(FakeProductContentLlm(), _photos(), self.SECRET_NOTE)
+            await _drain(events)
+
+        for record in caplog.records:
+            assert self.SECRET_NOTE not in record.getMessage()
+            assert "fornecedor" not in record.getMessage()
+
+        log = "\n".join(record.getMessage() for record in caplog.records)
+        assert f"note_length={len(self.SECRET_NOTE)}" in log
+
+    async def test_a_failure_logs_its_code_and_the_providers_reason(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """The engineer's half is written down -- it is the only place it is allowed to be."""
+        fake = FakeProductContentLlm(fail_before_facts=True)
+
+        with (
+            caplog.at_level(logging.WARNING, logger=USE_CASE),
+            pytest.raises(ProviderFailure),
+        ):
+            await _drain(generate_product_content(fake, _photos(), ""))
+
+        log = "\n".join(record.getMessage() for record in caplog.records)
+        assert f"code={ErrorCode.PROVIDER_FAILED.value}" in log
+        assert "api.anthropic.com" in log, "the reason is for the log, and reaches it"
+
+    async def test_a_retried_objection_count_is_visible_in_the_log(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        retried = FakeProductContentLlm(objection_counts=(2, 4))
+
+        with caplog.at_level(logging.WARNING, logger=USE_CASE):
+            await _drain(generate_product_content(retried, _photos(), ""))
+
+        log = "\n".join(record.getMessage() for record in caplog.records)
+        assert "attempt 1 returned 2 objections" in log

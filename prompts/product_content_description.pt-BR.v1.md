@@ -39,3 +39,23 @@ Escreva somente o que está visível nas fotos ou escrito na nota do vendedor.
 - Não afirme garantia, prazo de entrega, material de que você não tem certeza, compatibilidade com
   um modelo específico, resistência a peso nem país de fabricação.
 - Não repita o título palavra por palavra como primeira frase.
+
+## Exemplo trabalhado: uma primeira frase boa e uma ruim
+
+Para o mesmo produto — um suporte de headset impresso em 3D, preto fosco, com base larga.
+
+**Ruim:** "Este produto incrível é a melhor escolha para quem busca qualidade e durabilidade!"
+
+Por quê: não diz o que a coisa é. Quem lê isso na prévia da busca não sabe se é um suporte, um
+fone ou uma mesa. "Durabilidade" ainda afirma uma propriedade que a foto não mostra.
+
+**Bom:** "Suporte de headset impresso em 3D com acabamento preto fosco."
+
+Por quê: a primeira frase diz o produto, o processo e o acabamento — os termos pelos quais o
+comprador chegou até aqui — e cada um deles está visível na foto.
+
+Os títulos que você recebe seguem a mesma regra. Se o título entregue ao vendedor for
+`Suporte de Headset Preto Fosco Impresso em 3D`, a descrição fala desse mesmo produto, com mais
+espaço para o uso e o acabamento, e **não** repete o título palavra por palavra na abertura.
+
+Não escreva este exemplo de volta: ele é o padrão de **forma**, não o conteúdo.

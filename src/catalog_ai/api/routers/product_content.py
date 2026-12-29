@@ -13,16 +13,23 @@ then stream the rest.
 from collections.abc import AsyncIterator
 from typing import Annotated
 
-from fastapi import APIRouter, File, Form, UploadFile
-from fastapi.responses import StreamingResponse
+from fastapi import APIRouter, File, Form, Response, UploadFile
+from fastapi.responses import JSONResponse, StreamingResponse
 
 from catalog_ai.api.dependencies import ProductContentLlmDep
 from catalog_ai.api.sse import encode_event
+from catalog_ai.application.errors import ProviderFailure
 from catalog_ai.application.use_cases.generate_product_content import (
     ProductContentEvent,
     generate_product_content,
 )
-from catalog_ai.domain.product_content import validate_photos
+from catalog_ai.domain.product_content import (
+    STATUS_BY_ERROR_CODE,
+    EventName,
+    ProductContentError,
+    RequestRejected,
+    validate_photos,
+)
 
 router = APIRouter(prefix="/v1", tags=["product-content"])
 
@@ -43,7 +50,7 @@ async def create_product_content(
     llm: ProductContentLlmDep,
     photos: Annotated[list[UploadFile] | None, File()] = None,
     note: Annotated[str | None, Form()] = None,
-) -> StreamingResponse:
+) -> Response:
     """Stream the five results for one to five photos and an optional note.
 
     `photos` defaults to None rather than being required by the framework: zero parts is
@@ -51,14 +58,28 @@ async def create_product_content(
 
     `note` is collapsed to `""` when absent, empty or blank -- the contract makes absent and
     empty equivalent, so the provider must not be able to tell them apart.
+
+    Returns `Response` rather than `StreamingResponse` because a refused request is an ordinary
+    JSON body: the whole point of pulling the first event here is that the status line is still
+    open to negotiation at this stage.
     """
     parts = [((photo.content_type or ""), await photo.read()) for photo in photos or []]
 
-    # Judged from the bytes, never from the declared type. Raises `RequestRejected`.
-    validated = validate_photos(parts)
+    try:
+        # Judged from the bytes, never from the declared type.
+        validated = validate_photos(parts)
+    except RequestRejected as rejected:
+        # No provider call has been made, and none will be: a bad request costs nothing.
+        return _refusal(rejected.error)
 
     events = generate_product_content(llm, validated, (note or "").strip())
-    first = await anext(events)
+
+    try:
+        # The one pull that decides the status line. A failure here is still negotiable; the
+        # same failure one event later is not, and has to travel as an `error` event instead.
+        first = await anext(events)
+    except ProviderFailure as failure:
+        return _refusal(_failure_error(failure))
 
     return StreamingResponse(
         _frames(first, events),
@@ -67,10 +88,47 @@ async def create_product_content(
     )
 
 
+def _refusal(error: ProductContentError) -> JSONResponse:
+    """The contract's refusal body, with the status its own table fixes.
+
+    `status` is excluded rather than sent as null: before the stream opens the status line
+    carries it, and the contract's § 6 examples show the field absent. It reappears inside an
+    `error` event, where there is no status line to read it from.
+    """
+    return JSONResponse(
+        status_code=STATUS_BY_ERROR_CODE[error.code],
+        content=error.model_dump(mode="json", exclude={"status"}),
+    )
+
+
+def _failure_error(failure: ProviderFailure, *, with_status: bool = False) -> ProductContentError:
+    """The seller's half of a provider failure, shaped for whichever path carries it.
+
+    `failure.reason` -- the provider's own words, which may carry a URL, a request id or the
+    text of a credential -- is deliberately not read here. It belongs to the log, and the use
+    case has already written it there (FR-022).
+    """
+    status = STATUS_BY_ERROR_CODE[failure.code]
+    return ProductContentError(
+        code=failure.code,
+        message=failure.message,
+        status=status if with_status else None,
+    )
+
+
 async def _frames(
     first: ProductContentEvent, rest: AsyncIterator[ProductContentEvent]
 ) -> AsyncIterator[str]:
-    """Re-emit the event that was pulled to decide the status, then drain the others."""
+    """Re-emit the event that was pulled to decide the status, then drain the others.
+
+    A failure from here on cannot change the status line -- it was sent with the first event --
+    so it travels as an `error` event carrying the status it would have been. Nothing follows
+    it: the generator has already stopped, so no `done` can be sent, and the receiver is told
+    to discard the partial result rather than left to guess from a stream that merely ends.
+    """
     yield encode_event(*first)
-    async for event in rest:
-        yield encode_event(*event)
+    try:
+        async for event in rest:
+            yield encode_event(*event)
+    except ProviderFailure as failure:
+        yield encode_event(EventName.ERROR, _failure_error(failure, with_status=True))

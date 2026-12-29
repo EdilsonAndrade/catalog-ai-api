@@ -191,6 +191,14 @@ class AnthropicLlm:
             ProviderFailure: the provider failed, refused, ran out of tokens, called no tool,
                 or answered with an input the domain's own rules reject.
         """
+        logger.info(
+            "facts call starting: model=%s, photos=%d, bytes=%d, note_length=%d",
+            self._settings.model,
+            len(photos),
+            sum(len(photo.data) for photo in photos),
+            # Length only. The seller's own words about their own product are not log material.
+            len(note),
+        )
         try:
             client = self._get_async_client()
             message = await client.messages.create(
@@ -236,6 +244,12 @@ class AnthropicLlm:
         Raises:
             ProviderFailure: the provider failed before or part-way through the text.
         """
+        logger.info(
+            "description call starting: model=%s, photos=%d, note_length=%d",
+            self._settings.model,
+            len(photos),
+            len(note),
+        )
         try:
             client = self._get_async_client()
             async with client.messages.stream(

@@ -20,12 +20,20 @@ from fastapi import FastAPI
 
 from catalog_ai.api.app import create_app
 from catalog_ai.api.dependencies import get_product_content_llm, get_settings
-from catalog_ai.domain.product_content import RESULT_EVENT_ORDER, EventName
+from catalog_ai.application.errors import SAFE_FAILURE_MESSAGE
+from catalog_ai.domain.product_content import (
+    MAX_PHOTO_BYTES,
+    RESULT_EVENT_ORDER,
+    STATUS_BY_ERROR_CODE,
+    ErrorCode,
+    EventName,
+)
 from catalog_ai.infrastructure.settings import Settings
 from tests.fakes import (
     DEFAULT_CHUNKS,
     DEFAULT_LONG_TITLE,
     DEFAULT_SHORT_TITLE,
+    PROVIDER_ERROR_TEXT,
     FakeProductContentLlm,
 )
 
@@ -33,6 +41,7 @@ pytestmark = pytest.mark.anyio
 
 JPEG = b"\xff\xd8\xff\xe0" + b"\x00" * 64
 PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 64
+PDF = b"%PDF-1.4\n" + b"\x00" * 64
 
 ENDPOINT = "/v1/product-content"
 
@@ -231,3 +240,296 @@ async def _first_frame(chunks: AsyncIterator[str]) -> str:
         if "\n\n" in buffered:
             return buffered.split("\n\n")[0] + "\n\n"
     raise AssertionError(f"the stream closed before one complete event arrived: {buffered!r}")
+
+
+# --------------------------------------------------------------------------------------
+# User Story 3: a request that breaks the agreement is refused plainly -- an ordinary JSON
+# response, before any stream opens, and without the provider ever being contacted.
+# --------------------------------------------------------------------------------------
+
+
+def _assert_is_a_plain_refusal(response: httpx.Response, fake: FakeProductContentLlm) -> None:
+    """Every refusal shares these four properties, whatever went wrong."""
+    assert response.headers["content-type"].startswith("application/json")
+    assert "event:" not in response.text, "a refusal is never delivered as a stream"
+    assert "data:" not in response.text
+    assert fake.calls == [], "a bad request costs nothing: the provider was never contacted"
+
+
+class TestRefusals:
+    """FR-018, FR-019, FR-022: the contract's § 6, case by case."""
+
+    async def test_no_photos_at_all_is_refused_without_naming_one(
+        self, make_app: Callable[..., FastAPI]
+    ) -> None:
+        fake = FakeProductContentLlm()
+
+        async with _client(make_app(fake)) as client:
+            response = await client.post(ENDPOINT, data={"note": "sem foto nenhuma"})
+
+        assert response.status_code == 400
+        body = response.json()
+        assert body["code"] == ErrorCode.NO_PHOTO.value
+        assert body["photo_index"] is None, "no single photo is at fault"
+        _assert_is_a_plain_refusal(response, fake)
+
+    async def test_six_photos_are_refused_without_naming_one(
+        self, make_app: Callable[..., FastAPI]
+    ) -> None:
+        fake = FakeProductContentLlm()
+        photos = [JPEG + bytes([index]) for index in range(6)]
+
+        async with _client(make_app(fake)) as client:
+            response = await client.post(ENDPOINT, files=_photo_parts(*photos))
+
+        assert response.status_code == 400
+        body = response.json()
+        assert body["code"] == ErrorCode.TOO_MANY_PHOTOS.value
+        assert body["photo_index"] is None
+        _assert_is_a_plain_refusal(response, fake)
+
+    async def test_a_pdf_is_refused_and_its_position_named(
+        self, make_app: Callable[..., FastAPI]
+    ) -> None:
+        """The second part is the bad one, so the refusal says index 1 and not 0."""
+        fake = FakeProductContentLlm()
+
+        async with _client(make_app(fake)) as client:
+            response = await client.post(
+                ENDPOINT,
+                files=[
+                    ("photos", ("frente.jpg", JPEG, "image/jpeg")),
+                    ("photos", ("manual.pdf", PDF, "application/pdf")),
+                ],
+            )
+
+        assert response.status_code == 400
+        body = response.json()
+        assert body["code"] == ErrorCode.UNSUPPORTED_FORMAT.value
+        assert body["photo_index"] == 1
+        _assert_is_a_plain_refusal(response, fake)
+
+    async def test_a_photo_over_the_size_limit_is_refused_with_its_position(
+        self, make_app: Callable[..., FastAPI]
+    ) -> None:
+        fake = FakeProductContentLlm()
+        oversized = JPEG + b"\x00" * MAX_PHOTO_BYTES
+
+        async with _client(make_app(fake)) as client:
+            response = await client.post(
+                ENDPOINT,
+                files=[
+                    ("photos", ("frente.jpg", JPEG, "image/jpeg")),
+                    ("photos", ("verso.jpg", JPEG + b"\x01", "image/jpeg")),
+                    ("photos", ("grande.jpg", oversized, "image/jpeg")),
+                ],
+            )
+
+        assert response.status_code == 413
+        body = response.json()
+        assert body["code"] == ErrorCode.PHOTO_TOO_LARGE.value
+        assert body["photo_index"] == 2
+        _assert_is_a_plain_refusal(response, fake)
+
+    async def test_a_png_declared_as_jpeg_is_refused_as_an_unsupported_format(
+        self, make_app: Callable[..., FastAPI]
+    ) -> None:
+        """A caller contradicting its own bytes: the service cannot tell which half to believe."""
+        fake = FakeProductContentLlm()
+
+        async with _client(make_app(fake)) as client:
+            response = await client.post(
+                ENDPOINT, files=[("photos", ("mentira.jpg", PNG, "image/jpeg"))]
+            )
+
+        assert response.status_code == 400
+        body = response.json()
+        assert body["code"] == ErrorCode.UNSUPPORTED_FORMAT.value
+        assert body["photo_index"] == 0
+        _assert_is_a_plain_refusal(response, fake)
+
+    async def test_every_refusal_body_carries_the_contract_s_fields_and_no_others(
+        self, make_app: Callable[..., FastAPI]
+    ) -> None:
+        """`status` is absent before the stream opens -- the status line already carries it."""
+        async with _client(make_app()) as client:
+            response = await client.post(ENDPOINT, files=[("photos", ("x.pdf", PDF, ""))])
+
+        assert set(response.json()) == {"code", "message", "photo_index"}
+
+    async def test_a_refusal_speaks_portuguese_to_the_seller(
+        self, make_app: Callable[..., FastAPI]
+    ) -> None:
+        """The panel shows this text verbatim, so it has to read as a sentence."""
+        async with _client(make_app()) as client:
+            response = await client.post(ENDPOINT, data={"note": "nada"})
+
+        message = response.json()["message"]
+        assert message.endswith(".")
+        assert message[0].isupper()
+        assert "foto" in message.lower()
+
+    @pytest.mark.parametrize(
+        ("code", "expected"),
+        [(code, status) for code, status in STATUS_BY_ERROR_CODE.items() if status != 502],
+    )
+    async def test_each_request_level_code_maps_to_the_status_the_contract_states(
+        self, code: ErrorCode, expected: int
+    ) -> None:
+        """Read from the domain's own table, so a change there cannot drift from the contract."""
+        assert STATUS_BY_ERROR_CODE[code] == expected
+
+
+# --------------------------------------------------------------------------------------
+# User Story 4: a failure is reported, never hidden. Which of the two paths a failure
+# takes depends on one thing only -- whether the status line had already been sent.
+# --------------------------------------------------------------------------------------
+
+
+class TestProviderFailures:
+    """FR-020, FR-021, FR-022: the contract's § 6 and § 7, from the endpoint's side."""
+
+    async def test_a_failure_before_the_first_event_is_an_ordinary_502(
+        self, make_app: Callable[..., FastAPI]
+    ) -> None:
+        """Nothing had been sent, so the status line is still free to say what happened."""
+        fake = FakeProductContentLlm(fail_before_facts=True)
+
+        async with _client(make_app(fake)) as client:
+            response = await client.post(ENDPOINT, files=_photo_parts(JPEG))
+
+        assert response.status_code == 502
+        assert response.headers["content-type"].startswith("application/json")
+        assert "event:" not in response.text, "no stream was ever opened"
+
+        body = response.json()
+        assert body["code"] == ErrorCode.PROVIDER_FAILED.value
+        assert body["message"] == SAFE_FAILURE_MESSAGE
+        # Before the stream opens the status line carries the status, so the field is absent.
+        assert set(body) == {"code", "message", "photo_index"}
+
+    async def test_a_failure_after_two_chunks_arrives_as_an_error_event_and_ends_the_run(
+        self, make_app: Callable[..., FastAPI]
+    ) -> None:
+        """The status line said 200 two events ago; the failure has to travel in the stream."""
+        fake = FakeProductContentLlm(fail_after_chunks=2)
+
+        async with _client(make_app(fake)) as client:
+            response = await client.post(ENDPOINT, files=_photo_parts(JPEG))
+
+        assert response.status_code == 200
+        assert response.headers["content-type"].startswith("text/event-stream")
+
+        frames = await _collect(response)
+        names = [name for name, _ in frames]
+        assert names == [
+            EventName.TITLES.value,
+            EventName.DESCRIPTION.value,
+            EventName.DESCRIPTION.value,
+            EventName.ERROR.value,
+        ]
+
+        assert EventName.DONE.value not in names, "a failed run never claims to have finished"
+        assert names[-1] == EventName.ERROR.value, "nothing follows the error"
+
+        error = frames[-1][1]
+        assert error["code"] == ErrorCode.PROVIDER_FAILED.value
+        # Inside the stream there is no status line left to read, so the event carries it.
+        assert error["status"] == 502
+        assert error["message"] == SAFE_FAILURE_MESSAGE
+
+        # The two chunks that did arrive are the real ones, not a placeholder.
+        chunks = [data["chunk"] for name, data in frames if name == EventName.DESCRIPTION.value]
+        assert chunks == list(DEFAULT_CHUNKS[:2])
+
+    async def test_a_failure_before_a_single_chunk_still_arrives_as_an_error_event(
+        self, make_app: Callable[..., FastAPI]
+    ) -> None:
+        """The titles had gone out, so even an immediate failure is past the point of no return."""
+        fake = FakeProductContentLlm(fail_after_chunks=0)
+
+        async with _client(make_app(fake)) as client:
+            response = await client.post(ENDPOINT, files=_photo_parts(JPEG))
+
+        assert response.status_code == 200
+        names = [name for name, _ in await _collect(response)]
+        assert names == [EventName.TITLES.value, EventName.ERROR.value]
+
+    @pytest.mark.parametrize(
+        ("fake", "describes"),
+        [
+            (FakeProductContentLlm(), "a successful run"),
+            (FakeProductContentLlm(fail_after_chunks=1), "a run that failed mid-stream"),
+            (FakeProductContentLlm(objection_counts=(2,)), "a run whose objections never fit"),
+        ],
+    )
+    async def test_every_stream_this_endpoint_opens_ends_in_done_or_error(
+        self, make_app: Callable[..., FastAPI], fake: FakeProductContentLlm, describes: str
+    ) -> None:
+        """A stream that merely stops is the one outcome the contract does not allow.
+
+        The receiver cannot tell an abandoned run from a finished one by waiting, so every
+        stream has to end by saying which it was.
+        """
+        async with _client(make_app(fake)) as client:
+            response = await client.post(ENDPOINT, files=_photo_parts(JPEG))
+
+        if response.status_code != 200:
+            # Refused before the stream opened, which is the other half of the agreement.
+            assert "event:" not in response.text
+            return
+
+        names = [name for name, _ in await _collect(response)]
+        assert names[-1] in {EventName.DONE.value, EventName.ERROR.value}, describes
+
+    async def test_an_objection_count_that_never_fits_fails_before_the_stream_opens(
+        self, make_app: Callable[..., FastAPI]
+    ) -> None:
+        """The retry happens before the titles, so the seller gets a plain 502 and no half-run."""
+        fake = FakeProductContentLlm(objection_counts=(2,))
+
+        async with _client(make_app(fake)) as client:
+            response = await client.post(ENDPOINT, files=_photo_parts(JPEG))
+
+        assert response.status_code == 502
+        assert fake.facts_calls == 2
+        assert "event:" not in response.text
+
+
+class TestNothingLeaksOutOfAFailure:
+    """FR-022: the provider's own words stay in the log, on both delivery paths."""
+
+    @staticmethod
+    def _assert_nothing_leaked(body: str) -> None:
+        assert "ANTHROPIC_API_KEY" not in body
+        assert "sk-ant" not in body
+        assert "api.anthropic.com" not in body
+        assert "anthropic" not in body.lower(), "not even the provider's name"
+        assert "APIStatusError" not in body
+        assert "Traceback" not in body
+
+    async def test_the_pre_stream_path_leaks_no_provider_internals(
+        self, make_app: Callable[..., FastAPI]
+    ) -> None:
+        fake = FakeProductContentLlm(fail_before_facts=True, failure_reason=PROVIDER_ERROR_TEXT)
+
+        async with _client(make_app(fake)) as client:
+            response = await client.post(ENDPOINT, files=_photo_parts(JPEG))
+
+        assert response.status_code == 502
+        self._assert_nothing_leaked(response.text)
+        assert response.json()["message"] == SAFE_FAILURE_MESSAGE
+
+    async def test_the_mid_stream_path_leaks_no_provider_internals(
+        self, make_app: Callable[..., FastAPI]
+    ) -> None:
+        fake = FakeProductContentLlm(fail_after_chunks=1, failure_reason=PROVIDER_ERROR_TEXT)
+
+        async with _client(make_app(fake)) as client:
+            response = await client.post(ENDPOINT, files=_photo_parts(JPEG))
+
+        assert response.status_code == 200
+        self._assert_nothing_leaked(response.text)
+
+        error = (await _collect(response))[-1][1]
+        assert error["message"] == SAFE_FAILURE_MESSAGE
