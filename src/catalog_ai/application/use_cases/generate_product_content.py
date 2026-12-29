@@ -9,17 +9,26 @@ from whether it arrived, and only then open the stream.
 Imports `domain` and the port alone; the guard in tests/unit/test_architecture.py keeps it so.
 """
 
+import asyncio
 import logging
+import time
 from collections.abc import AsyncIterator, Sequence
 
+from catalog_ai.application.errors import ProviderFailure
 from catalog_ai.application.ports import ProductContentLlmPort
 from catalog_ai.domain.product_content import (
+    FIRST_RESULT_TIMEOUT_SECONDS,
+    MAX_OBJECTIONS,
+    MIN_OBJECTIONS,
+    TOTAL_RUN_TIMEOUT_SECONDS,
     DescriptionChunk,
     Done,
     EventName,
     EventPayload,
     Objections,
     Photo,
+    ProductFacts,
+    Titles,
     fit_titles,
 )
 
@@ -50,22 +59,167 @@ async def generate_product_content(
     contract says the two are equivalent.
 
     Raises:
-        ProviderFailure: propagated from the port. Whether it becomes a 502 response or an
-            `error` event depends only on whether the stream had opened, which is the API
-            layer's decision and not this generator's.
+        ProviderFailure: propagated from the port, or raised here when a limit in FR-017 is
+            passed or the objection count cannot be got right. Whether it becomes a 502
+            response or an `error` event depends only on whether the stream had opened, which
+            is the API layer's decision and not this generator's.
     """
-    logger.info("product content run starting: photos=%d, note_length=%d", len(photos), len(note))
+    started = time.monotonic()
+    logger.info(
+        "product content run starting: photos=%d, bytes=%d, note_length=%d",
+        len(photos),
+        sum(len(photo.data) for photo in photos),
+        # The note's *length*, never its text (FR-024). What the seller wrote about their own
+        # product is theirs, and a log is read by more people than a response body is.
+        len(note),
+    )
 
-    facts = await llm.draft_product_facts(photos, note)
+    try:
+        facts = await _draft_facts(llm, photos, note, started)
 
-    # The only place this feature builds a `Titles`. `fit_titles` is what makes an over-long
-    # title impossible to emit: the model's answer is a `DraftTitles` until this has run.
-    titles = fit_titles(facts.titles)
-    yield EventName.TITLES, titles
+        # The only place this feature builds a `Titles`. `fit_titles` is what makes an
+        # over-long title impossible to emit: the model's answer is a `DraftTitles` until
+        # this has run.
+        titles = fit_titles(facts.titles)
+        yield EventName.TITLES, titles
 
-    async for chunk in llm.stream_description(photos, note, titles):
-        yield EventName.DESCRIPTION, DescriptionChunk(chunk=chunk)
+        chunks = 0
+        async for chunk in _description_within_the_run_budget(llm, photos, note, titles, started):
+            chunks += 1
+            yield EventName.DESCRIPTION, DescriptionChunk(chunk=chunk)
 
-    yield EventName.DIMENSIONS, facts.dimensions
-    yield EventName.OBJECTIONS, Objections(items=facts.objections)
-    yield EventName.DONE, Done()
+        yield EventName.DIMENSIONS, facts.dimensions
+        yield EventName.OBJECTIONS, Objections(items=facts.objections)
+        yield EventName.DONE, Done()
+    except ProviderFailure as failure:
+        logger.warning(
+            "product content run failed after %.2fs: code=%s, reason=%s",
+            time.monotonic() - started,
+            failure.code.value,
+            failure.reason,
+        )
+        raise
+
+    logger.info(
+        "product content run finished in %.2fs: chunks=%d, dimension_source=%s, objections=%d",
+        time.monotonic() - started,
+        chunks,
+        facts.dimensions.source.value,
+        len(facts.objections),
+    )
+
+
+def _remaining(started: float) -> float:
+    """Seconds left of the whole run's budget. Negative once it is spent, which expires at once."""
+    return TOTAL_RUN_TIMEOUT_SECONDS - (time.monotonic() - started)
+
+
+async def _draft_facts(
+    llm: ProductContentLlmPort,
+    photos: Sequence[Photo],
+    note: str,
+    started: float,
+) -> ProductFacts:
+    """The facts call under FR-017's first limit, retry included.
+
+    The limit covers the retry rather than each attempt, because what FR-017 bounds is how long
+    the seller waits for the titles -- and the seller is waiting for the answer, not for an
+    attempt at one.
+
+    Raises:
+        ProviderFailure: the provider failed, or the titles did not arrive in time.
+    """
+    budget = min(float(FIRST_RESULT_TIMEOUT_SECONDS), _remaining(started))
+    call_started = time.monotonic()
+    try:
+        async with asyncio.timeout(budget):
+            facts = await _draft_facts_with_a_usable_objection_count(llm, photos, note)
+    except TimeoutError as exc:
+        raise ProviderFailure(
+            f"the facts call did not answer within {FIRST_RESULT_TIMEOUT_SECONDS}s"
+        ) from exc
+
+    logger.info("facts call finished in %.2fs", time.monotonic() - call_started)
+    return facts
+
+
+async def _draft_facts_with_a_usable_objection_count(
+    llm: ProductContentLlmPort,
+    photos: Sequence[Photo],
+    note: str,
+) -> ProductFacts:
+    """The facts call, asked a second time if the objection count is outside 3--5 (FR-016).
+
+    The count is checked here rather than in `ProductFacts`, because a model that answers with
+    two objections has not failed in a way a retry cannot fix -- and a validator that raises
+    during parsing leaves nothing to retry. `Objections` still enforces the range on the way
+    out, so the event itself cannot carry a bad count whatever happens here.
+
+    Out of range in **either** direction is retried. Six objections are asked for again rather
+    than trimmed to five: cutting the list would publish an answer the model did not give, and
+    the one it dropped might be the one the buyer cared about.
+
+    Exactly one retry. A second bad answer is a provider that is not going to comply, and the
+    seller is better served by a failure than by a third wait.
+
+    Raises:
+        ProviderFailure: both attempts answered outside the range.
+    """
+    for attempt in (1, 2):
+        facts = await llm.draft_product_facts(photos, note)
+        count = len(facts.objections)
+        if MIN_OBJECTIONS <= count <= MAX_OBJECTIONS:
+            return facts
+        logger.warning(
+            "facts call attempt %d returned %d objections, outside %d-%d",
+            attempt,
+            count,
+            MIN_OBJECTIONS,
+            MAX_OBJECTIONS,
+        )
+
+    raise ProviderFailure(
+        f"the facts call returned {count} objections on both attempts, outside "
+        f"{MIN_OBJECTIONS}-{MAX_OBJECTIONS}"
+    )
+
+
+async def _description_within_the_run_budget(
+    llm: ProductContentLlmPort,
+    photos: Sequence[Photo],
+    note: str,
+    titles: Titles,
+    started: float,
+) -> AsyncIterator[str]:
+    """The description stream, with FR-017's overall limit applied to each wait for a piece.
+
+    The budget is checked per piece against a deadline rather than wrapped once around the
+    whole run. A single `asyncio.timeout` spanning the outer generator's `yield` statements
+    would arm a cancellation that fires while this generator is suspended -- and the task it
+    cancels is then whatever the consumer happens to be doing, which is Starlette writing to a
+    socket, not this run. Per-piece, the cancellation can only ever land on this module's own
+    `await`, which is the only place it means what it says.
+
+    The ceiling is the same either way: no wait for a piece may reach past the run's deadline,
+    so a stalled provider is abandoned at `TOTAL_RUN_TIMEOUT_SECONDS` and not later.
+
+    Raises:
+        ProviderFailure: the provider failed part-way through, or the run passed its ceiling.
+    """
+    call_started = time.monotonic()
+    pieces = llm.stream_description(photos, note, titles)
+
+    while True:
+        try:
+            async with asyncio.timeout(_remaining(started)):
+                piece = await anext(pieces)
+        except StopAsyncIteration:
+            break
+        except TimeoutError as exc:
+            raise ProviderFailure(
+                f"the run passed its {TOTAL_RUN_TIMEOUT_SECONDS}s limit while the description "
+                "was being written"
+            ) from exc
+        yield piece
+
+    logger.info("description call finished in %.2fs", time.monotonic() - call_started)

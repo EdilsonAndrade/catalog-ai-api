@@ -68,3 +68,28 @@ nada disso está nas fotos. Uma objeção sem resposta honesta é uma objeção 
 escolha outra.
 
 Escreva a objeção como o comprador a faria, na primeira pessoa, e a resposta em uma ou duas frases.
+
+## Exemplo trabalhado: um título bom e um ruim
+
+Para o mesmo produto — um suporte de headset impresso em 3D, preto fosco, com base larga.
+
+**Ruim:** `Incrível Suporte Super Resistente de Alta Qualidade — Compre Já!`
+
+Por quê: gasta os primeiros 40 caracteres, que são o espaço mais valioso do título, em palavras
+que ninguém digita na busca. "Incrível", "Super Resistente" e "Alta Qualidade" não dizem o que a
+coisa é, e "Compre Já" não é um termo de busca. Pior: "Resistente" afirma uma resistência que a
+foto não mostra — é uma invenção, não um atributo.
+
+**Bom:** `Suporte de Headset Preto Fosco Impresso em 3D`
+
+Por quê: a primeira palavra é o que o produto é, e as seguintes são exatamente o que o comprador
+digitaria junto — o tipo, a cor, o acabamento, o processo. Cada palavra é verificável na foto.
+
+E o `titulo_longo` do mesmo produto usa o espaço a mais para atributos que também se procura, sem
+adjetivo novo nenhum:
+
+`Suporte de Headset em Impressão 3D Preto Fosco — Base Antiderrapante, Encaixe Universal para
+Fones Gamer e de Estúdio`
+
+Não escreva este exemplo de volta: ele é o padrão de **forma**, não o conteúdo. O produto nas
+fotos é outro.
