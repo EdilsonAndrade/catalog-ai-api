@@ -10,16 +10,25 @@ import pytest
 from pydantic import ValidationError
 
 from catalog_ai.domain.product_content import (
+    ACCEPTED_PHOTO_MEDIA_TYPES,
     LONG_TITLE_LIMIT,
+    MAX_PHOTO_BYTES,
+    MAX_PHOTOS,
     SHORT_TITLE_LIMIT,
     STATUS_BY_ERROR_CODE,
     Dimensions,
     DimensionSource,
+    DraftTitles,
     ErrorCode,
     Objection,
     Objections,
     ProductContentError,
+    RequestRejected,
     Titles,
+    fit_title,
+    fit_titles,
+    sniff_media_type,
+    validate_photos,
 )
 
 
@@ -178,3 +187,240 @@ class TestProductContentError:
     def test_an_unknown_code_is_rejected(self) -> None:
         with pytest.raises(ValidationError):
             ProductContentError(code="disk_full", message="Sem espaço.")  # type: ignore[arg-type]
+
+
+class TestFitTitle:
+    """FR-010, FR-011: a title that overshoots is cut at the last whole word that fits.
+
+    The rule exists because `Titles` refuses an over-long title outright. A model that writes
+    63 characters has not failed -- it has written three characters too many -- so the service
+    cuts it rather than turning the run into an error the seller cannot act on.
+    """
+
+    def test_a_title_inside_its_limit_is_returned_unchanged(self) -> None:
+        title = "Suporte de Headset Preto Fosco Impresso em 3D"
+
+        assert fit_title(title, SHORT_TITLE_LIMIT) == title
+
+    def test_a_title_exactly_at_its_limit_is_returned_unchanged(self) -> None:
+        title = "a" * SHORT_TITLE_LIMIT
+
+        assert fit_title(title, SHORT_TITLE_LIMIT) == title
+
+    def test_an_over_long_title_is_cut_at_the_last_whole_word(self) -> None:
+        assert fit_title("abcde fghij klmno", 12) == "abcde fghij"
+
+    def test_the_cut_never_lands_mid_word(self) -> None:
+        """The word "fghijklmno" does not fit, so it goes entirely rather than partly."""
+        assert fit_title("abcde fghijklmno", 10) == "abcde"
+
+    def test_a_word_ending_exactly_on_the_limit_survives_whole(self) -> None:
+        assert fit_title("abcdefghij klmno", 10) == "abcdefghij"
+
+    def test_a_single_word_longer_than_the_limit_is_cut_hard(self) -> None:
+        """A hard cut is wrong-looking, but an empty title breaks the contract outright."""
+        assert fit_title("abcdefghijklmno", 10) == "abcdefghij"
+
+    def test_surrounding_whitespace_is_stripped(self) -> None:
+        assert fit_title("   Suporte de Headset   ", SHORT_TITLE_LIMIT) == "Suporte de Headset"
+
+    def test_whitespace_left_by_the_cut_is_stripped(self) -> None:
+        assert fit_title("abcde   fghij", 8) == "abcde"
+
+    def test_a_dangling_comma_left_by_the_cut_is_stripped(self) -> None:
+        """Cutting after "preto," would publish a title that ends on a comma."""
+        assert fit_title("Suporte preto, com base larga", 14) == "Suporte preto"
+
+    def test_a_dangling_dash_left_by_the_cut_is_stripped(self) -> None:
+        assert fit_title("Suporte de Headset — Base Larga", 21) == "Suporte de Headset"
+
+    def test_accented_portuguese_counts_characters_not_bytes(self) -> None:
+        """60 accented characters are 120 bytes in UTF-8. Counting bytes would halve the title."""
+        accented = "ç" * SHORT_TITLE_LIMIT
+
+        assert fit_title(accented, SHORT_TITLE_LIMIT) == accented
+        assert len(accented.encode("utf-8")) == 2 * SHORT_TITLE_LIMIT
+
+    def test_an_accented_title_over_the_limit_is_cut_by_characters(self) -> None:
+        over = "ção " * 20  # 80 characters, 100 bytes
+
+        fitted = fit_title(over, 10)
+
+        assert fitted == "ção ção"
+        assert len(fitted) <= 10
+
+
+class TestFitTitles:
+    """`fit_titles` is the only way this feature builds a `Titles`."""
+
+    def test_each_title_gets_its_own_marketplace_limit(self) -> None:
+        draft = DraftTitles(short="palavra " * 20, long="palavra " * 40)
+
+        titles = fit_titles(draft)
+
+        assert isinstance(titles, Titles)
+        assert len(titles.short) <= SHORT_TITLE_LIMIT
+        assert len(titles.long) <= LONG_TITLE_LIMIT
+        assert titles.short.endswith("palavra")
+        assert titles.long.endswith("palavra")
+
+    def test_titles_already_inside_their_limits_pass_through(self) -> None:
+        draft = DraftTitles(short="Suporte de Headset", long="Suporte de Headset em 3D")
+
+        titles = fit_titles(draft)
+
+        assert titles.short == "Suporte de Headset"
+        assert titles.long == "Suporte de Headset em 3D"
+
+    def test_a_draft_accepts_a_title_over_the_limit(self) -> None:
+        """`DraftTitles` is the "before": overshooting is the model's normal behaviour."""
+        draft = DraftTitles(short="a" * 95, long="b" * 200)
+
+        assert len(draft.short) == 95
+        assert len(fit_titles(draft).short) == SHORT_TITLE_LIMIT
+
+    def test_an_empty_draft_title_is_rejected(self) -> None:
+        with pytest.raises(ValidationError):
+            DraftTitles(short="", long="ok")
+
+
+JPEG = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00"
+PNG = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
+WEBP = b"RIFF\x24\x00\x00\x00WEBPVP8 "
+
+
+class TestSniffMediaType:
+    """FR-018: the bytes decide what a photo is, never the label the caller put on it."""
+
+    @pytest.mark.parametrize(
+        ("data", "expected"),
+        [
+            (JPEG, "image/jpeg"),
+            (PNG, "image/png"),
+            (WEBP, "image/webp"),
+        ],
+    )
+    def test_magic_bytes_identify_each_accepted_format(self, data: bytes, expected: str) -> None:
+        assert sniff_media_type(data) == expected
+        assert expected in ACCEPTED_PHOTO_MEDIA_TYPES
+
+    def test_an_empty_body_is_not_an_image(self) -> None:
+        assert sniff_media_type(b"") is None
+
+    def test_a_pdf_is_not_an_image(self) -> None:
+        assert sniff_media_type(b"%PDF-1.7\n%\xe2\xe3\xcf\xd3") is None
+
+    def test_a_truncated_riff_header_is_not_a_webp(self) -> None:
+        """RIFF alone is any number of formats; only RIFF....WEBP is one of ours."""
+        assert sniff_media_type(b"RIFF\x24\x00\x00\x00WEB") is None
+
+    def test_a_riff_container_that_is_not_webp_is_refused(self) -> None:
+        assert sniff_media_type(b"RIFF\x24\x00\x00\x00WAVEfmt ") is None
+
+    def test_a_truncated_jpeg_marker_is_refused(self) -> None:
+        assert sniff_media_type(b"\xff\xd8") is None
+
+
+def _part(data: bytes, declared: str = "") -> tuple[str, bytes]:
+    """One received multipart part: what it claimed to be, and what it actually is."""
+    return (declared, data)
+
+
+class TestValidatePhotos:
+    """FR-001, FR-018, FR-019: what the service refuses before it spends a cent."""
+
+    def test_one_photo_becomes_one_validated_photo(self) -> None:
+        photos = validate_photos([_part(JPEG, "image/jpeg")])
+
+        assert len(photos) == 1
+        assert photos[0].index == 0
+        assert photos[0].media_type == "image/jpeg"
+        assert photos[0].data == JPEG
+
+    def test_photos_keep_the_order_they_arrived_in(self) -> None:
+        """The note may say "a segunda foto", so position is part of the meaning."""
+        photos = validate_photos([_part(JPEG), _part(PNG), _part(WEBP)])
+
+        assert [photo.index for photo in photos] == [0, 1, 2]
+        assert [photo.media_type for photo in photos] == ["image/jpeg", "image/png", "image/webp"]
+
+    def test_no_parts_at_all_is_refused_without_naming_a_photo(self) -> None:
+        with pytest.raises(RequestRejected) as raised:
+            validate_photos([])
+
+        assert raised.value.error.code is ErrorCode.NO_PHOTO
+        assert raised.value.error.photo_index is None
+        assert STATUS_BY_ERROR_CODE[raised.value.error.code] == 400
+
+    def test_more_than_five_parts_is_refused_without_naming_a_photo(self) -> None:
+        with pytest.raises(RequestRejected) as raised:
+            validate_photos([_part(JPEG)] * (MAX_PHOTOS + 1))
+
+        assert raised.value.error.code is ErrorCode.TOO_MANY_PHOTOS
+        assert raised.value.error.photo_index is None
+
+    def test_exactly_five_photos_at_the_size_limit_are_accepted(self) -> None:
+        """The boundary is inside the agreement, not outside it."""
+        at_limit = JPEG + b"\x00" * (MAX_PHOTO_BYTES - len(JPEG))
+        assert len(at_limit) == MAX_PHOTO_BYTES
+
+        photos = validate_photos([_part(at_limit, "image/jpeg")] * MAX_PHOTOS)
+
+        assert len(photos) == MAX_PHOTOS
+
+    def test_a_part_that_is_not_an_image_names_its_index(self) -> None:
+        with pytest.raises(RequestRejected) as raised:
+            validate_photos([_part(JPEG), _part(b"%PDF-1.7", "application/pdf")])
+
+        assert raised.value.error.code is ErrorCode.UNSUPPORTED_FORMAT
+        assert raised.value.error.photo_index == 1
+
+    def test_a_part_over_the_size_limit_names_its_index(self) -> None:
+        too_big = PNG + b"\x00" * (MAX_PHOTO_BYTES + 1 - len(PNG))
+
+        with pytest.raises(RequestRejected) as raised:
+            validate_photos([_part(JPEG), _part(JPEG), _part(too_big, "image/png")])
+
+        assert raised.value.error.code is ErrorCode.PHOTO_TOO_LARGE
+        assert raised.value.error.photo_index == 2
+        assert STATUS_BY_ERROR_CODE[raised.value.error.code] == 413
+
+    def test_a_photo_whose_label_lies_is_refused(self) -> None:
+        """Quickstart step 8: a PNG renamed to .jpg and sent as image/jpeg.
+
+        The bytes are an accepted format, so sniffing alone would wave it through. A caller
+        that contradicts itself is refused, because the service cannot tell which half to
+        believe -- and the provider is told the type the service verified, never the claim.
+        """
+        with pytest.raises(RequestRejected) as raised:
+            validate_photos([_part(PNG, "image/jpeg")])
+
+        assert raised.value.error.code is ErrorCode.UNSUPPORTED_FORMAT
+        assert raised.value.error.photo_index == 0
+
+    def test_an_undeclared_part_is_judged_by_its_bytes_alone(self) -> None:
+        photos = validate_photos([_part(WEBP)])
+
+        assert photos[0].media_type == "image/webp"
+
+    def test_the_common_image_jpg_spelling_is_not_treated_as_a_contradiction(self) -> None:
+        """ "image/jpg" is not a media type, but it is what many clients send for a JPEG."""
+        photos = validate_photos([_part(JPEG, "image/jpg")])
+
+        assert photos[0].media_type == "image/jpeg"
+
+    def test_the_first_offending_photo_in_received_order_is_the_one_reported(self) -> None:
+        too_big = JPEG + b"\x00" * (MAX_PHOTO_BYTES + 1 - len(JPEG))
+
+        with pytest.raises(RequestRejected) as raised:
+            validate_photos([_part(too_big, "image/jpeg"), _part(b"%PDF-1.7")])
+
+        assert raised.value.error.code is ErrorCode.PHOTO_TOO_LARGE
+        assert raised.value.error.photo_index == 0
+
+    def test_every_refusal_carries_a_readable_portuguese_message(self) -> None:
+        with pytest.raises(RequestRejected) as raised:
+            validate_photos([])
+
+        assert raised.value.error.message
+        assert raised.value.error.message[0].isupper()
