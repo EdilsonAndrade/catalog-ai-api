@@ -30,6 +30,7 @@ from catalog_ai.domain.product_image import (
     GeneratedImage,
     ImageKind,
     ImageSummary,
+    MeasurementOverlay,
     fits_byte_ceiling,
     format_centimetres,
     image_budget_seconds,
@@ -223,6 +224,44 @@ def test_an_established_size_yields_the_figures_it_established(source: Dimension
         "20 cm",
         "10 cm",
     )
+
+
+def test_a_height_alone_draws_the_height_alone() -> None:
+    """Amended 2026-12-29, and the case that drove the whole change.
+
+    A note reading "este produto tem 20cm de altura" now produces a measurement image showing
+    that height, where before it produced none at all.
+    """
+    overlay = overlay_for(Dimensions(height_cm=20, source=DimensionSource.PROMPT))
+
+    assert overlay is not None
+    assert overlay.height_label == "20 cm"
+    # No figure at all for what was never established -- not "0 cm", not an empty line.
+    assert overlay.width_label is None
+    assert overlay.depth_label is None
+
+
+@pytest.mark.parametrize(
+    ("known", "expected_label"),
+    [("length_cm", "depth_label"), ("width_cm", "width_label"), ("height_cm", "height_label")],
+)
+def test_each_dimension_alone_labels_only_itself(known: str, expected_label: str) -> None:
+    overlay = overlay_for(Dimensions(source=DimensionSource.PROMPT, **{known: 20}))
+
+    assert overlay is not None
+    labels = {"width_label", "height_label", "depth_label"}
+    assert getattr(overlay, expected_label) == "20 cm"
+    assert all(getattr(overlay, other) is None for other in labels - {expected_label})
+
+
+def test_an_overlay_with_nothing_to_draw_cannot_be_built() -> None:
+    """A measurement image carrying no figures is a wasted image and a silent failure.
+
+    `overlay_for` returns `None` in that case; this makes the empty overlay unrepresentable, so
+    no later change can start producing one by accident.
+    """
+    with pytest.raises(ValidationError):
+        MeasurementOverlay()
 
 
 def test_the_overlay_figures_come_from_the_dimensions_of_the_same_run() -> None:

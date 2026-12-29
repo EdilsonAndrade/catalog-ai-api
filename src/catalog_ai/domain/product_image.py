@@ -28,7 +28,6 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from catalog_ai.domain.product_content import (
     Dimensions,
-    DimensionSource,
     ErrorCode,
     EventName,
     ProductContentError,
@@ -238,11 +237,27 @@ class MeasurementOverlay(_Strict):
     Built only by `overlay_for`, never directly from a model's answer. That is what makes FR-041
     structural: the labels are derived from the same `Dimensions` the `dimensions` event carries,
     so the two cannot disagree, and no drawn number can be a model's hallucination.
+
+    A label is `None` when that dimension was not established, and the drawing step leaves that
+    line out altogether (FR-021, FR-041, amended 2026-12-29). `None` rather than `""` so a gap
+    cannot be confused with an empty figure, and so that drawing an unestablished dimension is a
+    type error rather than a blank line on a published photograph.
     """
 
-    width_label: Annotated[str, Field(min_length=1)]
-    height_label: Annotated[str, Field(min_length=1)]
-    depth_label: Annotated[str, Field(min_length=1)]
+    width_label: Annotated[str, Field(min_length=1)] | None = None
+    height_label: Annotated[str, Field(min_length=1)] | None = None
+    depth_label: Annotated[str, Field(min_length=1)] | None = None
+
+    @model_validator(mode="after")
+    def _at_least_one_figure_is_drawn(self) -> "MeasurementOverlay":
+        """An overlay with nothing to draw must not exist: `overlay_for` returns `None` instead.
+
+        Without this the measurement image could be produced as a plain photograph carrying no
+        figures at all, which is a wasted image and a silent failure of the thing it is for.
+        """
+        if not (self.width_label or self.height_label or self.depth_label):
+            raise ValueError("a measurement overlay must carry at least one figure")
+        return self
 
 
 PAYLOAD_BY_EVENT_WITH_IMAGES: dict[EventName, type[BaseModel]] = {
@@ -318,29 +333,29 @@ def resolve_parts(
 def overlay_for(dimensions: Dimensions) -> MeasurementOverlay | None:
     """The figures for the measurement image, or `None` when there is no size to show.
 
-    FR-019 and FR-021: a measurement image exists only when a size was genuinely established.
-    `Dimensions` already guarantees that an unknown source carries three nulls and any other
-    source carries all three measurements, so this needs no defensive checks -- the shape has
-    done that work.
+    FR-019 and FR-021: a measurement image exists only when at least one dimension was
+    genuinely established, and shows only the dimensions that were. `Dimensions` already
+    guarantees that an unknown source carries three nulls and that any other source carries at
+    least one measurement, so the shape has done the checking.
+
+    Amended 2026-12-29: a size known only in part used to yield no overlay at all, because
+    `Dimensions` could not express it. A note of "20cm de altura" now draws the height alone.
 
     Returning `None` rather than raising: no size is an ordinary, common outcome, not an error.
     """
-    if dimensions.source is DimensionSource.UNKNOWN:
-        return None
-
-    width, height, depth = dimensions.width_cm, dimensions.height_cm, dimensions.length_cm
-    if width is None or height is None or depth is None:
-        # Unreachable while `Dimensions` keeps its validator: a source other than `unknown`
-        # carries all three. Written as a narrowing rather than an assertion so the types hold
-        # without a runtime check that could fire in production, and so that weakening that
-        # validator degrades to "no measurement image" rather than to a crash.
+    if not dimensions.established:
         return None
 
     return MeasurementOverlay(
-        width_label=format_centimetres(width),
-        height_label=format_centimetres(height),
-        depth_label=format_centimetres(depth),
+        width_label=_label_or_none(dimensions.width_cm),
+        height_label=_label_or_none(dimensions.height_cm),
+        depth_label=_label_or_none(dimensions.length_cm),
     )
+
+
+def _label_or_none(value: float | None) -> str | None:
+    """A formatted figure, or nothing at all for a dimension that was never established."""
+    return None if value is None else format_centimetres(value)
 
 
 def format_centimetres(value: float) -> str:

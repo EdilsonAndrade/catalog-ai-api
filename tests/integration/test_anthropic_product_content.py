@@ -282,10 +282,15 @@ async def test_an_answer_with_no_tool_call_is_a_provider_failure(
         await adapter.draft_product_facts(photos, "")
 
 
-async def test_a_tool_input_that_breaks_the_domain_rules_is_a_provider_failure(
+async def test_a_height_alone_is_parsed_as_a_height_alone(
     adapter: AnthropicLlm, photos: list[Photo]
 ) -> None:
-    """Half a measurement is exactly what `Dimensions` refuses, and refusing is the point."""
+    """Amended 2026-12-29: this used to be a provider failure, and it is the commonest answer.
+
+    A seller writing "este produto tem 20cm de altura" gives the model one dimension and no
+    way to invent the other two honestly. Refusing the whole answer threw away the measurement
+    the seller had actually typed.
+    """
     _StubClient.message = _tool_use_message(
         {
             **WELL_FORMED_TOOL_INPUT,
@@ -293,6 +298,29 @@ async def test_a_tool_input_that_breaks_the_domain_rules_is_a_provider_failure(
                 "comprimento_cm": None,
                 "largura_cm": None,
                 "altura_cm": 10,
+                "origem": "photo_estimate",
+            },
+        }
+    )
+
+    facts = await adapter.draft_product_facts(photos, "")
+
+    assert facts.dimensions.height_cm == 10
+    assert (facts.dimensions.length_cm, facts.dimensions.width_cm) == (None, None)
+    assert facts.dimensions.established is True
+
+
+async def test_a_tool_input_that_breaks_the_domain_rules_is_a_provider_failure(
+    adapter: AnthropicLlm, photos: list[Photo]
+) -> None:
+    """A source claiming to know while reporting nothing is what `Dimensions` still refuses."""
+    _StubClient.message = _tool_use_message(
+        {
+            **WELL_FORMED_TOOL_INPUT,
+            "dimensoes": {
+                "comprimento_cm": None,
+                "largura_cm": None,
+                "altura_cm": None,
                 "origem": "photo_estimate",
             },
         }

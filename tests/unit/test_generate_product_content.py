@@ -209,18 +209,27 @@ class TestTheDimensionRules:
         measurements = (dimensions.length_cm, dimensions.width_cm, dimensions.height_cm)
         assert measurements == (None, None, None)
 
-    def test_a_half_filled_measurement_cannot_be_built_at_all(self) -> None:
-        """So a half-filled `dimensions` event is unreachable rather than merely unlikely.
+    def test_a_partly_known_measurement_is_emitted_as_the_part_that_is_known(self) -> None:
+        """Amended 2026-12-29: the one dimension the seller gave reaches the panel.
 
-        The model answering this way is a provider failure, raised where the answer is parsed --
-        see `test_a_tool_input_that_breaks_the_domain_rules_is_a_provider_failure` in
-        tests/integration/test_anthropic_product_content.py. Here the point is narrower and
-        stronger: there is no value of `Dimensions` the use case could emit that is partly
-        filled, because the type refuses to exist.
+        Previously this type refused to exist, so a note reading "20cm de altura" was emitted
+        as `unknown` with three nulls -- while the description in the same run quoted the 20 cm
+        back. Throwing away a measurement the seller typed was never the safe side of "never
+        invent a measurement".
         """
-        with pytest.raises(ValidationError):
-            Dimensions(length_cm=20, source=DimensionSource.PHOTO_ESTIMATE)
+        dimensions = Dimensions(height_cm=20, source=DimensionSource.PROMPT)
 
+        assert (dimensions.length_cm, dimensions.width_cm) == (None, None)
+        assert dimensions.height_cm == 20
+        assert dimensions.established is True
+
+    def test_what_remains_impossible_is_a_size_claimed_out_of_nothing(self) -> None:
+        """The two shapes that would be a lie are still unreachable, not merely unlikely."""
+        # A source that claims to know, knowing nothing.
+        with pytest.raises(ValidationError):
+            Dimensions(source=DimensionSource.PHOTO_ESTIMATE)
+
+        # And `unknown` that nonetheless reports a figure.
         with pytest.raises(ValidationError):
             Dimensions(length_cm=20, width_cm=15, height_cm=10, source=DimensionSource.UNKNOWN)
 

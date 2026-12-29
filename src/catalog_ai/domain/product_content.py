@@ -158,10 +158,19 @@ class Dimensions(_Strict):
 
     @model_validator(mode="after")
     def _measurements_match_source(self) -> "Dimensions":
-        """Dimensions are never invented, and never partly invented to fill the shape.
+        """Dimensions are never invented, and a gap is left as a gap.
 
-        `unknown` means all three are absent; any other source means all three are present.
-        A run that knows only the height reports `unknown`, not a height with two guesses.
+        `unknown` means all three are absent; any other source means **at least one** is
+        present. A run that establishes only the height reports that height with the other two
+        null, which is the whole of what it knows and no more.
+
+        Amended 2026-12-29 (EDI-160). It previously required all three for any source other
+        than `unknown`, so a note reading "este produto tem 20cm de altura" was reported as no
+        size at all -- while the description written in the same run used the 20 cm. The rule
+        was meant to stop two measurements being invented to complete the set; it also threw
+        away the one the seller had actually given. Discarding a known measurement is not the
+        safe side of "never invent": the seller typed it, and the panel went on to tell them it
+        could not be established.
         """
         measurements = (self.length_cm, self.width_cm, self.height_cm)
         if self.source is DimensionSource.UNKNOWN:
@@ -169,12 +178,17 @@ class Dimensions(_Strict):
                 raise ValueError(
                     "source 'unknown' requires length_cm, width_cm and height_cm to be null"
                 )
-        elif any(value is None for value in measurements):
+        elif all(value is None for value in measurements):
             raise ValueError(
-                f"source '{self.source.value}' requires length_cm, width_cm and height_cm "
-                "to all be present"
+                f"source '{self.source.value}' requires at least one of length_cm, width_cm "
+                "or height_cm to be present"
             )
         return self
+
+    @property
+    def established(self) -> bool:
+        """Whether any measurement at all is known. The measurement image hangs on this."""
+        return self.source is not DimensionSource.UNKNOWN
 
 
 class Objection(_Strict):

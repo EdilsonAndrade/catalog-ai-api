@@ -127,14 +127,42 @@ class TestDimensionsNeverInvented:
         with pytest.raises(ValidationError, match="null"):
             Dimensions(source=DimensionSource.UNKNOWN, **{field: 10})
 
+    @pytest.mark.parametrize("known", ["length_cm", "width_cm", "height_cm"])
+    def test_a_known_source_with_only_one_measurement_is_accepted(self, known: str) -> None:
+        """Amended 2026-12-29: a part of the size is reported as that part.
+
+        The case that drove this: a note reading "este produto tem 20cm de altura". The old
+        rule turned that into no size at all, while the description written in the same run
+        quoted the 20 cm back to the seller.
+        """
+        dimensions = Dimensions(source=DimensionSource.PROMPT, **{known: 20})
+
+        assert getattr(dimensions, known) == 20
+        absent = {"length_cm", "width_cm", "height_cm"} - {known}
+        assert all(getattr(dimensions, field) is None for field in absent)
+        assert dimensions.established is True
+
     @pytest.mark.parametrize("missing", ["length_cm", "width_cm", "height_cm"])
-    def test_a_known_source_missing_a_measurement_is_rejected(self, missing: str) -> None:
-        """Partly known is reported as unknown, not as two measurements and a hole."""
+    def test_a_known_source_missing_one_measurement_is_accepted(self, missing: str) -> None:
         values: dict[str, float] = {"length_cm": 20, "width_cm": 15, "height_cm": 10}
         del values[missing]
 
-        with pytest.raises(ValidationError, match="all be present"):
-            Dimensions(source=DimensionSource.PROMPT, **values)
+        dimensions = Dimensions(source=DimensionSource.PROMPT, **values)
+
+        assert getattr(dimensions, missing) is None
+        assert dimensions.established is True
+
+    @pytest.mark.parametrize("source", [DimensionSource.PROMPT, DimensionSource.PHOTO_ESTIMATE])
+    def test_a_known_source_with_no_measurement_at_all_is_rejected(
+        self, source: DimensionSource
+    ) -> None:
+        """Still structural: claiming a source while knowing nothing is the invented size."""
+        with pytest.raises(ValidationError, match="at least one"):
+            Dimensions(source=source)
+
+    def test_unknown_is_the_only_way_to_report_no_size(self) -> None:
+        """So a receiver can read `established` instead of checking three fields."""
+        assert Dimensions(source=DimensionSource.UNKNOWN).established is False
 
     @pytest.mark.parametrize("field", ["length_cm", "width_cm", "height_cm"])
     def test_a_zero_or_negative_measurement_is_rejected(self, field: str) -> None:

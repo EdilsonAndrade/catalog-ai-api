@@ -104,11 +104,20 @@ Sent once. **Dimensions are never invented.**
 
 - `prompt` — the measurements were stated in the seller's note.
 - `photo_estimate` — they were estimated from a photo (for example, a tape measure in shot).
-- `unknown` — no size could be established. **All three measurements are then `null`.**
+- `unknown` — **no** measurement at all could be established. All three are then `null`.
 
-When `source` is `prompt` or `photo_estimate`, all three measurements are present and greater than
-zero. The service never fills a missing measurement with a guess to complete the shape: if only part
-of the size is known, `source` is `unknown` and all three are `null`.
+When `source` is `prompt` or `photo_estimate`, **at least one** measurement is present and greater
+than zero, and the others may be `null`. A note reading "20cm de altura" yields `height_cm: 20` with
+`length_cm` and `width_cm` both `null`.
+
+The service never fills a missing measurement with a guess to complete the shape — a `null` means
+"not established" and must be shown as unknown rather than as zero.
+
+> **Changed in 1.1.** Until 1.1, `prompt` and `photo_estimate` required all three measurements, and a
+> partly known size was reported as `unknown` with three nulls. A receiver that assumed three-or-none
+> must now handle a partial size. The change was made because the commonest note a seller writes
+> states one dimension, and reporting it as no size at all discarded a measurement the seller had
+> given — while the description generated in the same run quoted it back to them.
 
 ### 2.5 `objections`
 
