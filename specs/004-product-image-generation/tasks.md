@@ -120,6 +120,9 @@ the product.
 - [ ] T027 [US3] Add the image gallery to `../voxelasduo-app/components/admin/PainelConteudoIA.tsx`: each image shown as it arrives with a selection control, ordered by `position`, with the short-set message from `image_summary` when fewer arrived than were asked for
 - [ ] T028 [US3] Extend `../voxelasduo-app/lib/conteudoProduto/aplicarAoFormulario.ts` and the panel's apply handler to upload each selected image through the existing `/api/produtos/upload` route and append the returned URLs to the product's `fotos`, leaving the existing photographs and their order untouched
   - **Tests**: extend the existing `aplicarAoFormulario` tests — selected images are appended after existing photographs, the existing order is preserved, unselected images are not uploaded, and a text-only run changes no photograph
+- [ ] T028a [US3] Correct the measurements message in `../voxelasduo-app/components/admin/PainelConteudoIA.tsx` so a partially known size is shown rather than reported as nothing: today the panel says "não foi possível estabelecer as medidas pelas fotos nem pela observação" on the same screen where the description it just wrote states the height the seller typed
+  - **Depends on**: T033a, which is what makes a partial size reportable at all. Until then the message is accurate, if unhelpful
+  - **Tests**: Playwright — a stream carrying a height alone shows that height and no "não foi possível" message; a stream with `source="unknown"` and three nulls still shows it
 - [ ] T029 [US3] Write Playwright coverage in `../voxelasduo-app/e2e/` for the story: generate against a stubbed stream, assert every image is selected, press apply once and assert the photographs and the text landed with no error message shown; assert the last image cannot be unselected; run the same flow at a 390×844 viewport for FR-037
 - [ ] T030 [US3] Write `tests/e2e/test_product_images.py::test_images_and_text_in_one_run` — a single run with everything on produces the text and the images in the agreed order, which is the service-side half of the one-click flow
 
@@ -142,8 +145,14 @@ size anywhere and get none.
 - [ ] T032 [US4] Add the count control to `../voxelasduo-app/components/admin/PainelConteudoIA.tsx`, preselected at 3, bounded 3–9, with the Mercado Livre six-photograph warning above 6
   - **Tests**: Playwright — the control defaults to 3, the warning appears at 7 and 8 and does not block generating, and no value outside 3–9 can be submitted
 - [ ] T033 [US4] Write `tests/e2e/test_product_images.py::test_requested_count_is_honoured` — a request for five scene images yields exactly five and `image_summary` reports five requested
-- [ ] T034 [US5] Add `draw_measurement_overlay` to `src/catalog_ai/infrastructure/image_pipeline.py`: draw the horizontal, vertical and depth dimension lines with their centimetre figures at the fixed insets from research.md §4, over the clean photograph, before the JPEG encoding step
-  - **Tests**: extend `tests/unit/test_image_pipeline.py` — the exact label strings come from `MeasurementOverlay` and not from any model output; a 20 × 15 × 10 overlay draws `20 cm`, `15 cm` and `10 cm`; the result is still square, still JPEG and still under the ceiling; the overlay is byte-identical for identical input
+- [ ] T033a [US5] Relax the all-or-nothing rule in `Dimensions` (`src/catalog_ai/domain/product_content.py`) so a source other than `unknown` carries **at least one** measurement rather than all three, with `unknown` still meaning all three are null, and update `prompts/product_content_facts.pt-BR.v1.md` to report the dimensions it established instead of falling back to `unknown` when one is missing
+  - **Why**: found on 2026-12-29 — a live note of "este produto tem 20cm de altura" returned `source="unknown"` while the description used the 20 cm, so no measurement image could ever be produced for the commonest kind of note. See the 2026-12-29 clarification in spec.md
+  - **Also**: amend `contracts/product-content.md` § 2.4, which states the all-or-nothing rule in so many words ("if only part of the size is known, `source` is `unknown` and all three are `null`"). A receiver may currently assume three-or-none, so this is a change they can see and the version note must say so
+  - **Tests**: extend `tests/unit/test_product_content_rules.py` — a height alone is accepted with the other two null; `unknown` with any measurement present is still refused; nothing is estimated to fill the gap. Extend `tests/unit/test_prompts.py` for the instruction's wording, and `tests/unit/test_contract_examples.py` for the amended § 2.4
+- [ ] T033b [US5] Make `overlay_for` and `MeasurementOverlay` carry only the dimensions that were established, so an absent one produces no label rather than an empty one (FR-021, FR-041)
+  - **Tests**: extend `tests/unit/test_product_image_rules.py` — a height-only size yields an overlay with the height label and no others; an all-null size still yields `None`; a label is never produced for a null measurement
+- [ ] T034 [US5] Add `draw_measurement_overlay` to `src/catalog_ai/infrastructure/image_pipeline.py`: draw a dimension line with its centimetre figure for **each established** dimension at the fixed insets from research.md §4, drawing none for a dimension that is absent, over the clean photograph, before the JPEG encoding step
+  - **Tests**: extend `tests/unit/test_image_pipeline.py` — the exact label strings come from `MeasurementOverlay` and not from any model output; a 20 × 15 × 10 overlay draws `20 cm`, `15 cm` and `10 cm`; a height-only overlay draws `20 cm` alone and no empty lines; the result is still square, still JPEG and still under the ceiling; the overlay is byte-identical for identical input
 - [ ] T035 [US5] Extend `generate_product_images` to produce exactly one measurement image, and only when `overlay_for(dimensions)` returns an overlay, using the measurement prompt and the overlay step, positioned after the scene images and not counted against `scene_count`
   - **Tests**: extend `tests/integration/test_generate_product_images.py` — a known size yields `scene_count + 1` images with exactly one of kind `measurement`; `source="unknown"` yields no measurement image; a note and a photo estimate disagreeing yields the note's figures (FR-022)
 - [ ] T036 [US5] Write `tests/e2e/test_product_images.py::test_measurement_image_only_when_the_size_is_real` — a note stating the size yields a measurement image whose `image_summary` sets `measurement_included`, and the same request with no size information yields `dimensions.source == "unknown"`, no measurement image, and `measurement_included` false
@@ -238,7 +247,9 @@ make a listing competitive rather than merely complete.
 
 **Increment 4 (Phase F + G, T037–T049)**: the failure behaviour, the logging and the manual sign-off.
 
-**Total**: 49 tasks — 10 foundation, 9 for US1, 3 for US2, 8 for US3, 6 for US4+US5, 7 for US6, 6 polish.
+**Total**: 52 tasks — 10 foundation, 9 for US1, 3 for US2, 9 for US3, 8 for US4+US5, 7 for US6, 6 polish.
+T028a, T033a and T033b were added on 2026-12-29 after a live run showed a one-dimension note
+reported as no size at all; see the clarification of that date in spec.md.
 
 ---
 

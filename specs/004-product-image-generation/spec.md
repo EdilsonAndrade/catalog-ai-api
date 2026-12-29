@@ -81,6 +81,24 @@ reads the contract today keeps working unchanged if it ignores the addition.
   what buyers already see on marketplace listings and it states the measurement rather than leaving the
   buyer to infer it from a familiar object.
 
+### Session 2026-12-29 (found while testing the panel against the running service)
+
+A live run with the note "este produto tem 20cm de altura" returned **no** measurements at all, while
+the description and an objection answer both used the 20 cm. The cause is EDI-159's rule in
+`Dimensions`: a source other than `unknown` requires length, width **and** height, so a note giving one
+dimension is reported as `unknown`. Under FR-019 that also means no measurement image would ever be
+produced for such a note — and one dimension is the most common thing a seller writes.
+
+- Q: What should a partially known size produce? → A: Report what is known and leave the rest null, and
+  draw dimension lines only for the dimensions actually established. Nothing is invented, which is what
+  the all-or-nothing rule was protecting; but a seller who typed 20 cm sees 20 cm, and a measurement
+  image can be produced from a single dimension. This amends FR-019, FR-040 and FR-041 below, and
+  requires relaxing the `Dimensions` validator that EDI-159 introduced.
+- Q: The panel says "não foi possível estabelecer as medidas" on the same screen where the description
+  it just wrote states 20 cm. When is that fixed? → A: With the panel work in Phase D (T023–T030),
+  since that component is being edited there anyway. The message must reflect a partial size rather
+  than treating anything short of three dimensions as nothing.
+
 ## User Scenarios & Testing *(mandatory)*
 
 ### User Story 1 - The seller gets publishable photographs of the real product (Priority: P1)
@@ -340,12 +358,15 @@ text results are still shown, and the panel can be used again without reloading.
 
 **The measurement image**
 
-- **FR-019**: The service MUST produce exactly one measurement image when, and only when, the product's
-  size has been established from the note or from a reference object visible in a photograph.
+- **FR-019**: The service MUST produce exactly one measurement image when, and only when, at least one
+  of the product's dimensions has been established from the note or from a reference object visible in
+  a photograph. *(Amended 2026-12-29: one established dimension is enough; it previously required a
+  complete size, which a note such as "20cm de altura" never provides.)*
 - **FR-020**: The measurement image MUST NOT count toward the number of scene images requested; it is
   produced in addition to them.
-- **FR-021**: When no size can be established, the service MUST produce no measurement image, and MUST
-  NOT show or imply a size it does not know.
+- **FR-021**: When no dimension at all can be established, the service MUST produce no measurement
+  image, and MUST NOT show or imply a size it does not know. A dimension that was not established MUST
+  be left out of the image rather than estimated to complete the set.
 - **FR-022**: The size shown in the measurement image MUST agree with the measurements result of the
   same run, including its resolution of a note and a photograph disagreeing — the note wins.
 
@@ -400,11 +421,12 @@ text results are still shown, and the panel can be used again without reloading.
 **Measurement image appearance**
 
 - **FR-040**: The measurement image MUST show dimension lines with the figures in centimetres drawn over
-  a clean photograph of the product, along its width, height and depth, so the size is stated rather
-  than inferred.
+  a clean photograph of the product, along each dimension that was established, so the size is stated
+  rather than inferred. *(Amended 2026-12-29: previously required all three; a run knowing only the
+  height draws only the height.)*
 - **FR-041**: The figures drawn on the measurement image MUST be the established measurements
   themselves, unrounded beyond what fits legibly, and MUST NOT disagree with the measurements result of
-  the same run.
+  the same run. A dimension absent from that result MUST carry no line and no figure.
 - **FR-042**: The measurement image MUST carry no scale reference it cannot justify — no invented
   measuring tape, ruler or everyday object placed for comparison.
 
