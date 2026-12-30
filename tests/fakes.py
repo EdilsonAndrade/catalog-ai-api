@@ -23,6 +23,7 @@ from catalog_ai.domain.product_content import (
     ProductFacts,
     Titles,
 )
+from catalog_ai.domain.product_image import ImageKind
 
 
 class RaisingLlm:
@@ -180,3 +181,127 @@ class FakeProductContentLlm:
         """The count for this call. The last entry repeats, so `(2,)` is wrong forever."""
         index = min(self.facts_calls - 1, len(self.objection_counts) - 1)
         return self.objection_counts[index]
+
+
+def tiny_png(colour: tuple[int, int, int] = (200, 120, 40), size: int = 64) -> bytes:
+    """A real, decodable PNG, built in-process.
+
+    Deliberately a *real* image rather than `b"not-an-image"`: the normalisation pipeline and the
+    measurement overlay then run for real against the fake provider, so the squaring, the resize,
+    the JPEG encoding and the drawing are all exercised by the tests that use this stand-in.
+    Mocking the pipeline instead would leave its promises -- square, JPEG, under 1 MB -- tested
+    nowhere but in its own unit tests.
+
+    Pillow is imported here rather than at module scope: `tests/fakes.py` is imported by the
+    architecture guard's own test run, and keeping the import local makes it obvious that this
+    is a test fixture's dependency and not the package's.
+    """
+    from io import BytesIO
+
+    from PIL import Image
+
+    buffer = BytesIO()
+    Image.new("RGB", (size, size), colour).save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+class RaisingProductImageLlm:
+    """Satisfies `ProductImageLlmPort`, but fails loudly if anything actually calls it.
+
+    The image twin of `RaisingLlm` and `RaisingProductContentLlm`, and installed as the default
+    stand-in for the same reason: a test that reaches a paid image provider should fail with a
+    traceback pointing at whatever made the call, not pass quietly because no key was configured.
+    """
+
+    async def generate_image(
+        self,
+        photos: Sequence[Photo],
+        instruction: str,
+        kind: ImageKind,
+        variation: int,
+    ) -> bytes:
+        raise AssertionError(
+            "The image provider was contacted when it must not be: generate_image "
+            f"({kind.value}, variation {variation}, {len(photos)} photo(s))."
+        )
+
+
+class FakeProductImageLlm:
+    """Satisfies `ProductImageLlmPort` with a real tiny PNG and switchable failures.
+
+    Every failure mode the feature has to cope with is a constructor switch, so a test says what
+    should go wrong and asserts what the seller gets -- rather than patching the adapter, which
+    would test the patch instead of the use case.
+
+    `fail_variations` and `stall_variations` are keyed by the `variation` the port is called
+    with, which is what lets a test make *one* image of a set fail and assert that the others
+    still arrive (FR-025a). `attempts` records every call, so the retry rule (FR-025) is checked
+    by counting rather than by trusting.
+    """
+
+    def __init__(
+        self,
+        *,
+        image: bytes | None = None,
+        fail_variations: Sequence[int] = (),
+        fail_times: int | None = None,
+        stall_variations: Sequence[int] = (),
+        stall_seconds: float = 5.0,
+        undecodable_variations: Sequence[int] = (),
+        failure_reason: str = PROVIDER_ERROR_TEXT,
+    ) -> None:
+        self.image = image if image is not None else tiny_png()
+        self.fail_variations = set(fail_variations)
+        # None means "fail for ever"; a number means fail that many attempts and then succeed,
+        # which is how "one retry rescued it" is told apart from "one retry was not enough".
+        self.fail_times = fail_times
+        self.stall_variations = set(stall_variations)
+        self.stall_seconds = stall_seconds
+        self.undecodable_variations = set(undecodable_variations)
+        self.failure_reason = failure_reason
+
+        self.attempts: list[tuple[ImageKind, int]] = []
+        self.completed: list[tuple[ImageKind, int]] = []
+        """Calls that ran all the way to an answer.
+
+        Separate from `attempts`, which is recorded on the way in: the difference between
+        the two is what a test needs to assert that an abandoned run really stopped work
+        rather than merely stopped reading it.
+        """
+
+        self.instructions: list[str] = []
+        self.photo_batches: list[tuple[Photo, ...]] = []
+
+    def attempts_for(self, variation: int) -> int:
+        """How many times one image was attempted. Two means it was retried exactly once."""
+        return sum(1 for _, seen in self.attempts if seen == variation)
+
+    @property
+    def kinds(self) -> list[ImageKind]:
+        return [kind for kind, _ in self.attempts]
+
+    async def generate_image(
+        self,
+        photos: Sequence[Photo],
+        instruction: str,
+        kind: ImageKind,
+        variation: int,
+    ) -> bytes:
+        self.attempts.append((kind, variation))
+        self.instructions.append(instruction)
+        self.photo_batches.append(tuple(photos))
+
+        if variation in self.stall_variations:
+            await asyncio.sleep(self.stall_seconds)
+
+        if variation in self.fail_variations and (
+            self.fail_times is None or self.attempts_for(variation) <= self.fail_times
+        ):
+            raise ProviderFailure(self.failure_reason)
+
+        if variation in self.undecodable_variations:
+            self.completed.append((kind, variation))
+            return b"this is not an image at all"
+
+        self.completed.append((kind, variation))
+        return self.image

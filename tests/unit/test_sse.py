@@ -9,6 +9,7 @@ The expected bytes come from `contracts/product-content.md` §5, read from disk,
 checked against the document the storefront was built from rather than against a copy of it.
 """
 
+import base64
 import json
 import re
 from pathlib import Path
@@ -16,6 +17,7 @@ from typing import Any
 
 import pytest
 
+from catalog_ai.api.schemas import image_event
 from catalog_ai.api.sse import encode_event
 from catalog_ai.domain.product_content import (
     PAYLOAD_BY_EVENT,
@@ -31,6 +33,12 @@ from catalog_ai.domain.product_content import (
     ProductContentError,
     Titles,
 )
+from catalog_ai.domain.product_image import (
+    OUTPUT_MEDIA_TYPE,
+    GeneratedImage,
+    ImageKind,
+    ImageSummary,
+)
 
 CONTRACT_PATH = Path(__file__).resolve().parents[2] / "contracts" / "product-content.md"
 
@@ -38,13 +46,26 @@ CONTRACT_PATH = Path(__file__).resolve().parents[2] / "contracts" / "product-con
 def _successful_example_frames() -> list[tuple[EventName, dict[str, Any]]]:
     """The frames of the contract's §5 success stream, in order."""
     text = CONTRACT_PATH.read_text(encoding="utf-8")
+    # Contract 1.1 added two more streams that also end in `done` (images only, and a run with a
+    # measurement image), so "ends in done" no longer identifies §5 on its own. The success
+    # stream is the one carrying *all five* text results; the 1.1 examples each omit some.
     blocks = [
         block
         for block in re.findall(r"^```text\n(.*?)^```", text, flags=re.DOTALL | re.MULTILINE)
         if "event: done" in block
+        and all(
+            f"event: {name.value}" in block
+            for name in (
+                EventName.TITLES,
+                EventName.DESCRIPTION,
+                EventName.DIMENSIONS,
+                EventName.OBJECTIONS,
+            )
+        )
+        and "event: image" not in block
     ]
     assert len(blocks) == 1, (
-        f"Expected exactly one successful example stream in {CONTRACT_PATH.name}, "
+        f"Expected exactly one complete text-only success stream in {CONTRACT_PATH.name}, "
         f"found {len(blocks)}."
     )
 
@@ -259,3 +280,62 @@ class TestTheWholeStreamJoinsUp:
             line.removeprefix("event: ") for line in stream.splitlines() if line.startswith("event")
         ] == ["titles", "description", "description", "dimensions", "objections", "done"]
         assert stream.count("\n\n") == len(events)
+
+
+class TestImageEvents:
+    """EDI-160: an image is a result like any other, carried in one frame.
+
+    The risk this guards is specific: an image payload is thousands of times larger than a title
+    and arrives base64-encoded. If any of it were to break across lines, SSE's own framing would
+    read the remainder as a separate event and the receiver would see a truncated picture.
+    """
+
+    def test_an_image_renders_as_one_frame_with_its_data_on_a_single_line(self) -> None:
+        image = GeneratedImage(
+            kind=ImageKind.SCENE,
+            position=2,
+            media_type=OUTPUT_MEDIA_TYPE,
+            data=bytes(range(256)) * 40,
+        )
+
+        frame = encode_event(EventName.IMAGE, image_event(image))
+
+        head, data_line, blank, tail = frame.split("\n")
+        assert head == "event: image"
+        assert data_line.startswith("data: ")
+        assert (blank, tail) == ("", "")
+        # One `data:` line and nothing else: base64 contains no newline, which is exactly why
+        # it is used rather than any raw encoding.
+        assert frame.count("data:") == 1
+
+    def test_the_image_survives_the_round_trip_byte_for_byte(self) -> None:
+        """A photograph that decodes to something other than what was generated is worse than
+        no photograph: it would reach a listing looking subtly corrupt."""
+        original = bytes(range(256)) * 97
+
+        frame = encode_event(
+            EventName.IMAGE,
+            image_event(
+                GeneratedImage(
+                    kind=ImageKind.MEASUREMENT,
+                    position=0,
+                    media_type=OUTPUT_MEDIA_TYPE,
+                    data=original,
+                )
+            ),
+        )
+        payload = json.loads(frame.split("data: ", 1)[1].strip())
+
+        assert base64.b64decode(payload["data_base64"]) == original
+        assert payload["kind"] == "measurement"
+        assert payload["position"] == 0
+        assert payload["media_type"] == "image/jpeg"
+
+    def test_the_summary_renders_with_the_contracts_field_names(self) -> None:
+        frame = encode_event(
+            EventName.IMAGE_SUMMARY,
+            ImageSummary(requested=3, delivered=2, measurement_included=False),
+        )
+        payload = json.loads(frame.split("data: ", 1)[1].strip())
+
+        assert payload == {"requested": 3, "delivered": 2, "measurement_included": False}

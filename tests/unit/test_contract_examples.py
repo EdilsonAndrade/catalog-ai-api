@@ -9,6 +9,7 @@ The document is read from disk on purpose. Copying the examples into this file w
 point: the thing under test is the document a developer actually reads.
 """
 
+import base64
 import json
 import re
 from pathlib import Path
@@ -27,6 +28,7 @@ from catalog_ai.domain.product_content import (
     ProductContentError,
     Titles,
 )
+from catalog_ai.domain.product_image import PAYLOAD_BY_EVENT_WITH_IMAGES, ImageSummary
 
 CONTRACT_PATH = Path(__file__).resolve().parents[2] / "contracts" / "product-content.md"
 
@@ -327,3 +329,78 @@ class TestTheExamplesAreActuallyChecked:
     def test_an_unknown_field_in_an_example_would_be_caught(self) -> None:
         with pytest.raises(ValidationError):
             _validate([(EventName.TITLES, {"short": "ok", "long": "ok", "medium": "oops"})])
+
+
+def _validate_including_images(frames: list[Frame]) -> None:
+    """Every frame's data, against the model that owns that event, images included."""
+    combined = {**PAYLOAD_BY_EVENT, **PAYLOAD_BY_EVENT_WITH_IMAGES}
+    for name, payload in frames:
+        combined[name].model_validate(payload)
+
+
+class TestEveryExampleStreamWithoutException:
+    """EDI-160: *all* the examples are executable, not just the first of each kind.
+
+    The per-section fixtures above each return the first block matching their criterion, which
+    was fine while there was one stream per section. Version 1.1 added two more that also end in
+    `done`, so without this class they would have been decorative — present in the prose and
+    checked by nothing, which is precisely the drift this file exists to prevent.
+    """
+
+    def test_the_version_1_1_examples_were_added(self) -> None:
+        """Guards the guard: a renamed section must not make the checks below pass vacuously."""
+        blocks = _event_stream_blocks()
+        with_images = [b for b in blocks if "event: image" in b]
+
+        assert len(with_images) >= 2, (
+            f"Expected at least two 1.1 example streams carrying images, found {len(with_images)}."
+        )
+
+    def test_every_frame_of_every_example_validates(self) -> None:
+        for block in _event_stream_blocks():
+            _validate_including_images(_parse_frames(block))
+
+    def test_every_image_example_carries_decodable_bytes(self) -> None:
+        """A `data_base64` that does not decode would be an example promising the impossible."""
+        for block in _event_stream_blocks():
+            for name, payload in _parse_frames(block):
+                if name is EventName.IMAGE:
+                    assert isinstance(payload["data_base64"], str)
+                    assert base64.b64decode(payload["data_base64"], validate=True)
+
+    def test_the_image_events_always_precede_done(self) -> None:
+        """The compatibility promise of 1.1, asserted on the contract's own examples."""
+        for block in _event_stream_blocks():
+            names = [name for name, _ in _parse_frames(block)]
+            if EventName.IMAGE not in names:
+                continue
+            assert names[-1] is EventName.DONE
+            assert names.index(EventName.IMAGE_SUMMARY) > max(
+                index for index, name in enumerate(names) if name is EventName.IMAGE
+            )
+
+    def test_every_summary_agrees_with_the_images_beside_it(self) -> None:
+        """An example whose summary contradicted its own frames would teach the storefront a
+        rule the service does not follow."""
+        for block in _event_stream_blocks():
+            frames = _parse_frames(block)
+            summaries = [p for name, p in frames if name is EventName.IMAGE_SUMMARY]
+            if not summaries:
+                continue
+            images = [p for name, p in frames if name is EventName.IMAGE]
+            summary = ImageSummary.model_validate(summaries[0])
+
+            assert summary.delivered == len(images), block
+            assert summary.measurement_included == any(
+                image["kind"] == "measurement" for image in images
+            )
+
+    def test_the_images_only_example_omits_the_text_results(self) -> None:
+        """Contract 1.1 §9: a switched-off part is *absent*, not empty."""
+        for block in _event_stream_blocks():
+            names = [name for name, _ in _parse_frames(block)]
+            if EventName.IMAGE in names and EventName.TITLES not in names:
+                assert EventName.DESCRIPTION not in names
+                assert EventName.OBJECTIONS not in names
+                return
+        pytest.fail("No example shows a run with images and no text results (contract 1.1 §9).")

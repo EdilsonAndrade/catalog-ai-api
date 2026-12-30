@@ -11,15 +11,19 @@ from pydantic import ValidationError
 
 from catalog_ai.domain.product_content import (
     ACCEPTED_PHOTO_MEDIA_TYPES,
+    FULL_RESULT_EVENT_ORDER,
     LONG_TITLE_LIMIT,
     MAX_PHOTO_BYTES,
     MAX_PHOTOS,
+    PAYLOAD_BY_EVENT,
+    RESULT_EVENT_ORDER,
     SHORT_TITLE_LIMIT,
     STATUS_BY_ERROR_CODE,
     Dimensions,
     DimensionSource,
     DraftTitles,
     ErrorCode,
+    EventName,
     Objection,
     Objections,
     ProductContentError,
@@ -30,6 +34,7 @@ from catalog_ai.domain.product_content import (
     sniff_media_type,
     validate_photos,
 )
+from catalog_ai.domain.product_image import PAYLOAD_BY_EVENT_WITH_IMAGES
 
 
 def _objection(n: int = 1) -> dict[str, str]:
@@ -122,14 +127,42 @@ class TestDimensionsNeverInvented:
         with pytest.raises(ValidationError, match="null"):
             Dimensions(source=DimensionSource.UNKNOWN, **{field: 10})
 
+    @pytest.mark.parametrize("known", ["length_cm", "width_cm", "height_cm"])
+    def test_a_known_source_with_only_one_measurement_is_accepted(self, known: str) -> None:
+        """Amended 2026-12-29: a part of the size is reported as that part.
+
+        The case that drove this: a note reading "este produto tem 20cm de altura". The old
+        rule turned that into no size at all, while the description written in the same run
+        quoted the 20 cm back to the seller.
+        """
+        dimensions = Dimensions(source=DimensionSource.PROMPT, **{known: 20})
+
+        assert getattr(dimensions, known) == 20
+        absent = {"length_cm", "width_cm", "height_cm"} - {known}
+        assert all(getattr(dimensions, field) is None for field in absent)
+        assert dimensions.established is True
+
     @pytest.mark.parametrize("missing", ["length_cm", "width_cm", "height_cm"])
-    def test_a_known_source_missing_a_measurement_is_rejected(self, missing: str) -> None:
-        """Partly known is reported as unknown, not as two measurements and a hole."""
+    def test_a_known_source_missing_one_measurement_is_accepted(self, missing: str) -> None:
         values: dict[str, float] = {"length_cm": 20, "width_cm": 15, "height_cm": 10}
         del values[missing]
 
-        with pytest.raises(ValidationError, match="all be present"):
-            Dimensions(source=DimensionSource.PROMPT, **values)
+        dimensions = Dimensions(source=DimensionSource.PROMPT, **values)
+
+        assert getattr(dimensions, missing) is None
+        assert dimensions.established is True
+
+    @pytest.mark.parametrize("source", [DimensionSource.PROMPT, DimensionSource.PHOTO_ESTIMATE])
+    def test_a_known_source_with_no_measurement_at_all_is_rejected(
+        self, source: DimensionSource
+    ) -> None:
+        """Still structural: claiming a source while knowing nothing is the invented size."""
+        with pytest.raises(ValidationError, match="at least one"):
+            Dimensions(source=source)
+
+    def test_unknown_is_the_only_way_to_report_no_size(self) -> None:
+        """So a receiver can read `established` instead of checking three fields."""
+        assert Dimensions(source=DimensionSource.UNKNOWN).established is False
 
     @pytest.mark.parametrize("field", ["length_cm", "width_cm", "height_cm"])
     def test_a_zero_or_negative_measurement_is_rejected(self, field: str) -> None:
@@ -182,7 +215,26 @@ class TestProductContentError:
             ErrorCode.UNSUPPORTED_FORMAT: 400,
             ErrorCode.PHOTO_TOO_LARGE: 413,
             ErrorCode.PROVIDER_FAILED: 502,
+            # EDI-160, contract version 1.1.
+            ErrorCode.INVALID_IMAGE_COUNT: 400,
+            ErrorCode.NOTHING_REQUESTED: 400,
+            ErrorCode.IMAGE_PROVIDER_FAILED: 502,
         }
+
+    def test_no_code_is_left_without_a_status(self) -> None:
+        """A code added without a status would raise a KeyError while building the refusal —
+        at the moment of failing, which is the worst possible time to fail differently."""
+        assert set(STATUS_BY_ERROR_CODE) == set(ErrorCode)
+
+    def test_an_image_failure_is_a_distinct_code_from_a_text_failure(self) -> None:
+        """FR-026: the panel must be able to say the *images* failed while the text is good.
+
+        Both are 502s, so only the code distinguishes them — which is why they are two codes
+        and not one.
+        """
+        assert ErrorCode.IMAGE_PROVIDER_FAILED is not ErrorCode.PROVIDER_FAILED
+        assert STATUS_BY_ERROR_CODE[ErrorCode.IMAGE_PROVIDER_FAILED] == 502
+        assert STATUS_BY_ERROR_CODE[ErrorCode.PROVIDER_FAILED] == 502
 
     def test_an_unknown_code_is_rejected(self) -> None:
         with pytest.raises(ValidationError):
@@ -424,3 +476,47 @@ class TestValidatePhotos:
 
         assert raised.value.error.message
         assert raised.value.error.message[0].isupper()
+
+
+class TestEventOrderWithImages:
+    """EDI-160: the images were added without disturbing the agreement already in place.
+
+    The compatibility promise of contract 1.1 is that a receiver written against 1.0 keeps
+    reading the same sequence. These tests are what makes that a fact rather than an intention.
+    """
+
+    def test_the_version_1_0_order_is_untouched(self) -> None:
+        """If this ever changes, every storefront built against 1.0 breaks at once."""
+        assert RESULT_EVENT_ORDER == (
+            EventName.TITLES,
+            EventName.DESCRIPTION,
+            EventName.DIMENSIONS,
+            EventName.OBJECTIONS,
+            EventName.DONE,
+        )
+
+    def test_the_image_events_sit_between_objections_and_done(self) -> None:
+        """Last but for `done`, so a receiver that ignores them sees exactly the 1.0 order."""
+        assert FULL_RESULT_EVENT_ORDER.index(EventName.IMAGE) > FULL_RESULT_EVENT_ORDER.index(
+            EventName.OBJECTIONS
+        )
+        assert FULL_RESULT_EVENT_ORDER.index(EventName.IMAGE_SUMMARY) == (
+            FULL_RESULT_EVENT_ORDER.index(EventName.IMAGE) + 1
+        )
+        assert FULL_RESULT_EVENT_ORDER[-1] is EventName.DONE
+
+    def test_dropping_the_image_events_gives_back_the_version_1_0_order(self) -> None:
+        """The compatibility promise, stated as the identity it actually is."""
+        without_images = tuple(
+            name
+            for name in FULL_RESULT_EVENT_ORDER
+            if name not in {EventName.IMAGE, EventName.IMAGE_SUMMARY}
+        )
+
+        assert without_images == RESULT_EVENT_ORDER
+
+    def test_every_event_has_a_payload_model(self) -> None:
+        """Including the two new ones, so the contract-example test can validate them."""
+        combined = {**PAYLOAD_BY_EVENT, **PAYLOAD_BY_EVENT_WITH_IMAGES}
+
+        assert set(combined) == set(EventName)

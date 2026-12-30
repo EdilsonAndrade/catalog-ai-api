@@ -23,10 +23,33 @@ ALLOWED_LAYERS = {
 }
 
 #: Top-level modules the guarded layers must never import: a web framework, a provider SDK,
-#: or an I/O library. `fastapi.responses` is caught by `fastapi`.
+#: or an I/O library. `fastapi.responses` is caught by `fastapi`, `google.genai` by `google`,
+#: and `PIL.Image` by `PIL`.
 FORBIDDEN_TOP_LEVEL = frozenset(
-    {"fastapi", "starlette", "anthropic", "httpx", "requests", "os", "pathlib"}
+    {
+        "fastapi",
+        "starlette",
+        "anthropic",
+        "httpx",
+        "requests",
+        "os",
+        "pathlib",
+        # EDI-160's two new dependencies. The image provider and the image library are
+        # infrastructure, and the rules about how many images a run produces must stay
+        # testable without either of them installed.
+        "google",
+        "PIL",
+    }
 )
+
+#: Third-party modules that may be imported by exactly one module each. A dependency with one
+#: import site can be replaced by editing one file; one that has leaked across the codebase
+#: cannot, which is what Principle I's "external services behind a port" is protecting against.
+SINGLE_IMPORT_SITE = {
+    "anthropic": "infrastructure/anthropic_llm.py",
+    "google": "infrastructure/gemini_images.py",
+    "PIL": "infrastructure/image_pipeline.py",
+}
 
 
 def _imported_names(source: Path) -> Iterator[tuple[int, str]]:
@@ -72,3 +95,87 @@ def test_inward_layers_import_nothing_forbidden() -> None:
             ]
 
     assert not violations, "Dependencies must point inward only:\n  " + "\n  ".join(violations)
+
+
+def test_each_provider_dependency_has_exactly_one_import_site() -> None:
+    """EDI-160: a dependency reached from one file can be swapped by editing that file.
+
+    The feature adds two third-party dependencies, and the plan's whole fallback position -- if
+    Gemini turns out to drift on the product, change the provider behind the port -- rests on
+    there being exactly one place that knows about it. Pillow is the same story for the image
+    work. A second import site anywhere would quietly cost us that, and nothing else in the
+    suite would notice.
+    """
+    offenders: list[str] = []
+
+    for module, expected_site in SINGLE_IMPORT_SITE.items():
+        sites = sorted(
+            source.relative_to(PACKAGE_ROOT).as_posix()
+            for source in PACKAGE_ROOT.rglob("*.py")
+            if any(name.split(".")[0] == module for _, name in _imported_names(source))
+        )
+        if sites != [expected_site]:
+            offenders.append(
+                f"{module} imported by {sites or ['nothing']}, expected [{expected_site}]"
+            )
+
+    assert not offenders, "Each provider dependency gets one import site:\n  " + "\n  ".join(
+        offenders
+    )
+
+
+# --------------------------------------------------------------------------------------
+# T045: the modules EDI-160 added, named rather than merely covered by the sweep above.
+# --------------------------------------------------------------------------------------
+
+#: Each new module, with what it is specifically forbidden to reach for. The sweep above
+#: already covers these; naming them means a failure says *which* promise broke, rather than
+#: "a module in application imports something it should not".
+NEW_MODULE_RULES = {
+    "domain/product_image.py": frozenset({"fastapi", "google", "PIL", "anthropic", "httpx"}),
+    "application/use_cases/generate_product_images.py": frozenset(
+        {"fastapi", "google", "PIL", "anthropic", "httpx"}
+    ),
+}
+
+
+def test_the_image_rules_depend_on_nothing_that_has_to_be_installed() -> None:
+    """The counts, the ceiling and the measurement rule stay testable on their own.
+
+    This is what makes `test_product_image_rules.py` able to assert the whole of User Story 4
+    and 5's logic without a provider SDK, an image library or a web framework present.
+    """
+    for relative, forbidden in NEW_MODULE_RULES.items():
+        source = PACKAGE_ROOT / relative
+        assert source.exists(), f"{relative} has moved; this guard needs updating"
+
+        offenders = {
+            name.split(".")[0]
+            for _, name in _imported_names(source)
+            if name.split(".")[0] in forbidden
+        }
+        assert offenders == set(), f"{relative} imports {sorted(offenders)}"
+
+
+def test_the_image_pipeline_is_still_the_only_place_pillow_is_used() -> None:
+    """Restated for the overlay, which is the second reason to reach for a drawing library.
+
+    `draw_measurement_overlay` was the obvious place for a second `from PIL import ImageDraw`
+    somewhere more convenient; keeping it here is what keeps the fallback in plan.md real.
+    """
+    users = {
+        str(source.relative_to(PACKAGE_ROOT)).replace("\\", "/")
+        for source in PACKAGE_ROOT.rglob("*.py")
+        for _, name in _imported_names(source)
+        if name.split(".")[0] == "PIL"
+    }
+
+    assert users == {SINGLE_IMPORT_SITE["PIL"]}
+
+
+def test_the_drawing_entry_points_both_live_in_that_one_module() -> None:
+    """Both halves of the image pipeline, so neither drifts into a layer that may not draw."""
+    pipeline = (PACKAGE_ROOT / "infrastructure" / "image_pipeline.py").read_text(encoding="utf-8")
+
+    assert "def normalise(" in pipeline
+    assert "def draw_measurement_overlay(" in pipeline

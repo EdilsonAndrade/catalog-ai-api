@@ -50,9 +50,17 @@ comprador realmente busca (medida, compatibilidade, material, acabamento, quanti
   `origem: "photo_estimate"`.
 - Qualquer outro caso → `origem: "unknown"` e os três campos em `null`.
 
-Se você só consegue estabelecer parte do tamanho — a altura, mas não a largura —, a resposta é
-`unknown` com os três em `null`. Completar a forma com um palpite é pior que admitir que não sabe:
-o vendedor publica a medida, o comprador recebe outra coisa, e a devolução é dele.
+Se você só consegue estabelecer parte do tamanho — a altura, mas não a largura —, **informe a
+parte que sabe** e deixe as outras em `null`, mantendo a origem (`prompt` ou `photo_estimate`).
+Uma nota que diz "20cm de altura" vira `altura_cm: 20` com `comprimento_cm` e `largura_cm` em
+`null`.
+
+O que continua proibido é *completar* a forma com um palpite: o vendedor publica a medida, o
+comprador recebe outra coisa, e a devolução é dele. Deixar um campo em `null` é dizer "não sei",
+e isso é sempre melhor que um número inventado — mas jogar fora a medida que o vendedor escreveu
+também não é honestidade, é perder o que ele já tinha dito.
+
+`unknown` com os três em `null` é só para quando você não estabelece **nenhuma** das medidas.
 
 Ordem dos campos: `comprimento_cm` é a maior dimensão da base, `largura_cm` a outra dimensão da
 base, `altura_cm` a vertical.

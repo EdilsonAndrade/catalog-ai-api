@@ -65,6 +65,21 @@ class ErrorCode(StrEnum):
     PHOTO_TOO_LARGE = "photo_too_large"
     PROVIDER_FAILED = "provider_failed"
 
+    # EDI-160, contract version 1.1.
+    INVALID_IMAGE_COUNT = "invalid_image_count"
+    """Fewer than three or more than nine scene images were asked for."""
+
+    NOTHING_REQUESTED = "nothing_requested"
+    """Every part of the run was switched off, so there is nothing to produce."""
+
+    IMAGE_PROVIDER_FAILED = "image_provider_failed"
+    """The *images* failed while the text of the same run may be perfectly good.
+
+    Deliberately distinct from `PROVIDER_FAILED`. The panel has to be able to tell the seller
+    that the photographs failed and that the title and description they can see are still
+    theirs to apply (FR-024, FR-026); one shared code could not say that.
+    """
+
 
 class EventName(StrEnum):
     """The five result events, plus the error that can replace the tail of a run."""
@@ -76,6 +91,13 @@ class EventName(StrEnum):
     DONE = "done"
     ERROR = "error"
 
+    # EDI-160, contract version 1.1.
+    IMAGE = "image"
+    """One generated image. Sent once per delivered image, as each one completes."""
+
+    IMAGE_SUMMARY = "image_summary"
+    """How many images were asked for and how many arrived. Sent once, after the last image."""
+
 
 RESULT_EVENT_ORDER: tuple[EventName, ...] = (
     EventName.TITLES,
@@ -84,7 +106,27 @@ RESULT_EVENT_ORDER: tuple[EventName, ...] = (
     EventName.OBJECTIONS,
     EventName.DONE,
 )
-"""The fixed order of a successful run. `description` may repeat; the others arrive once."""
+"""The fixed order of a successful run. `description` may repeat; the others arrive once.
+
+Unchanged by EDI-160, deliberately. This is the version 1.0 agreement, and a receiver written
+against it must keep reading the same sequence -- which is exactly what the image events sitting
+*after* `objections` preserves. See `FULL_RESULT_EVENT_ORDER` for a run that also has images.
+"""
+
+FULL_RESULT_EVENT_ORDER: tuple[EventName, ...] = (
+    EventName.TITLES,
+    EventName.DESCRIPTION,
+    EventName.DIMENSIONS,
+    EventName.OBJECTIONS,
+    EventName.IMAGE,
+    EventName.IMAGE_SUMMARY,
+    EventName.DONE,
+)
+"""The order of a run that produces images too (contract 1.1 §2.1).
+
+`image` may repeat, like `description`. Events for parts that were switched off are absent
+rather than empty, so this is the order of what *does* arrive, not a checklist of what must.
+"""
 
 
 class _Strict(BaseModel):
@@ -116,10 +158,19 @@ class Dimensions(_Strict):
 
     @model_validator(mode="after")
     def _measurements_match_source(self) -> "Dimensions":
-        """Dimensions are never invented, and never partly invented to fill the shape.
+        """Dimensions are never invented, and a gap is left as a gap.
 
-        `unknown` means all three are absent; any other source means all three are present.
-        A run that knows only the height reports `unknown`, not a height with two guesses.
+        `unknown` means all three are absent; any other source means **at least one** is
+        present. A run that establishes only the height reports that height with the other two
+        null, which is the whole of what it knows and no more.
+
+        Amended 2026-12-29 (EDI-160). It previously required all three for any source other
+        than `unknown`, so a note reading "este produto tem 20cm de altura" was reported as no
+        size at all -- while the description written in the same run used the 20 cm. The rule
+        was meant to stop two measurements being invented to complete the set; it also threw
+        away the one the seller had actually given. Discarding a known measurement is not the
+        safe side of "never invent": the seller typed it, and the panel went on to tell them it
+        could not be established.
         """
         measurements = (self.length_cm, self.width_cm, self.height_cm)
         if self.source is DimensionSource.UNKNOWN:
@@ -127,12 +178,17 @@ class Dimensions(_Strict):
                 raise ValueError(
                     "source 'unknown' requires length_cm, width_cm and height_cm to be null"
                 )
-        elif any(value is None for value in measurements):
+        elif all(value is None for value in measurements):
             raise ValueError(
-                f"source '{self.source.value}' requires length_cm, width_cm and height_cm "
-                "to all be present"
+                f"source '{self.source.value}' requires at least one of length_cm, width_cm "
+                "or height_cm to be present"
             )
         return self
+
+    @property
+    def established(self) -> bool:
+        """Whether any measurement at all is known. The measurement image hangs on this."""
+        return self.source is not DimensionSource.UNKNOWN
 
 
 class Objection(_Strict):
@@ -185,6 +241,12 @@ STATUS_BY_ERROR_CODE: dict[ErrorCode, Literal[400, 413, 502]] = {
     ErrorCode.UNSUPPORTED_FORMAT: 400,
     ErrorCode.PHOTO_TOO_LARGE: 413,
     ErrorCode.PROVIDER_FAILED: 502,
+    # EDI-160, contract version 1.1. The two request-level codes are judged before any provider
+    # call and so always travel as a status line; the image failure almost always travels as an
+    # `error` event, because the image events come last and the stream is open by then.
+    ErrorCode.INVALID_IMAGE_COUNT: 400,
+    ErrorCode.NOTHING_REQUESTED: 400,
+    ErrorCode.IMAGE_PROVIDER_FAILED: 502,
 }
 """The HTTP status each failure maps to, per the contract's table."""
 

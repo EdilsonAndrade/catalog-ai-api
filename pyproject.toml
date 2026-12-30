@@ -11,6 +11,16 @@ dependencies = [
     "pydantic-settings>=2.6",
     "anthropic>=0.40",
     "python-multipart>=0.0.37",
+    # The image provider. Claude produces no images, so the feature that generates product
+    # photographs cannot reuse the Anthropic adapter -- this is an addition, not a replacement
+    # (research.md §1). Imported by `infrastructure/gemini_images.py` and nowhere else.
+    "google-genai>=1.0",
+    # Image decoding, squaring, resizing and JPEG encoding, plus the measurement overlay.
+    # Justified under Principle IV because the contract promises a *hard* 1 MB ceiling and an
+    # exact 1200x1200 square: both have to be measured after encoding rather than requested
+    # from a provider and hoped for (research.md §3). Imported by
+    # `infrastructure/image_pipeline.py` and nowhere else.
+    "pillow>=11.0",
 ]
 
 [dependency-groups]

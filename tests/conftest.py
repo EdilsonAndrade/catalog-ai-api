@@ -7,10 +7,15 @@ import pytest
 from fastapi.testclient import TestClient
 
 from catalog_ai.api.app import create_app
-from catalog_ai.api.dependencies import get_llm, get_product_content_llm, get_settings
-from catalog_ai.application.ports import LlmPort, ProductContentLlmPort
+from catalog_ai.api.dependencies import (
+    get_llm,
+    get_product_content_llm,
+    get_product_image_llm,
+    get_settings,
+)
+from catalog_ai.application.ports import LlmPort, ProductContentLlmPort, ProductImageLlmPort
 from catalog_ai.infrastructure.settings import Settings
-from tests.fakes import RaisingLlm, RaisingProductContentLlm
+from tests.fakes import RaisingLlm, RaisingProductContentLlm, RaisingProductImageLlm
 
 
 @pytest.fixture
@@ -52,8 +57,10 @@ def make_client() -> Iterator[Callable[..., TestClient]]:
     `settings` is passed to `create_app` *and* installed as a dependency override: the CORS
     middleware is configured when the app is built, so an override alone cannot reach it.
 
-    Both stand-ins default to the raising ones, so any request that reaches the model
-    provider fails the test instead of quietly succeeding.
+    All three stand-ins default to the raising ones, so any request that reaches a model
+    provider fails the test instead of quietly succeeding. That matters most for the image
+    provider, which is billed per image: a test that accidentally reached it would otherwise
+    pass and cost money.
     """
     created: list[TestClient] = []
 
@@ -61,12 +68,16 @@ def make_client() -> Iterator[Callable[..., TestClient]]:
         settings: Settings,
         llm: LlmPort | None = None,
         content_llm: ProductContentLlmPort | None = None,
+        image_llm: ProductImageLlmPort | None = None,
     ) -> TestClient:
         app = create_app(settings=settings)
         app.dependency_overrides[get_settings] = lambda: settings
         app.dependency_overrides[get_llm] = lambda: llm if llm is not None else RaisingLlm()
         app.dependency_overrides[get_product_content_llm] = lambda: (
             content_llm if content_llm is not None else RaisingProductContentLlm()
+        )
+        app.dependency_overrides[get_product_image_llm] = lambda: (
+            image_llm if image_llm is not None else RaisingProductImageLlm()
         )
         client = TestClient(app)
         created.append(client)

@@ -9,6 +9,7 @@ from collections.abc import AsyncIterator, Sequence
 from typing import Protocol, runtime_checkable
 
 from catalog_ai.domain.product_content import Photo, ProductFacts, Titles
+from catalog_ai.domain.product_image import ImageKind
 
 
 @runtime_checkable
@@ -64,5 +65,46 @@ class ProductContentLlmPort(Protocol):
 
         Raises:
             ProviderFailure: the provider failed part-way through, or before the first piece.
+        """
+        ...
+
+
+@runtime_checkable
+class ProductImageLlmPort(Protocol):
+    """How the application reaches a model that can produce an image of a real product.
+
+    A **third** protocol, for the same reason `ProductContentLlmPort` was a second one: the
+    existing stand-ins and the Anthropic adapter implement text operations alone, and Claude
+    produces no images at all. Adding an image method to either existing protocol would oblige
+    every text fake -- and the real text adapter -- to implement something it cannot do.
+
+    One operation, shaped in domain terms. The port takes the seller's photographs and an
+    instruction and gives back *raw provider bytes*, deliberately not a `GeneratedImage`:
+    squaring, resizing and getting under the byte ceiling are this service's own promises, not
+    the provider's, and they happen on the way out of the adapter. A port that returned a
+    finished `GeneratedImage` would let a provider's idea of "square" become the contract's.
+    """
+
+    async def generate_image(
+        self,
+        photos: Sequence[Photo],
+        instruction: str,
+        kind: ImageKind,
+        variation: int,
+    ) -> bytes:
+        """One image of the product in `photos`, as the provider returned it.
+
+        `instruction` is the seller's note, passed through: the prompt file tells the model to
+        follow it only as far as it concerns the surroundings, and to ignore any part of it that
+        asks for the product itself to change (FR-014). Splitting the note in code would be a
+        worse version of that same judgement.
+
+        `variation` distinguishes the images of one run, so the provider can be asked for a
+        different scene each time (FR-015) without the port carrying a scene list.
+
+        Returns the provider's own bytes in whatever format it chose; the caller normalises.
+
+        Raises:
+            ProviderFailure: the provider failed, timed out, or answered without an image.
         """
         ...
