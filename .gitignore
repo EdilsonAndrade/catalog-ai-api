@@ -17,6 +17,9 @@ dist/
 !.env.example
 .mcp.json
 
+# Vercel CLI local link (project and org ids, pulled env files)
+.vercel/
+
 # OS / editor
 .DS_Store
 Thumbs.db

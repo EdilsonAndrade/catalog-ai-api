@@ -280,6 +280,52 @@ Dependencies point inward only. `domain` and `application` import no web framewo
 SDK and no I/O library — enforced automatically by `tests/unit/test_architecture.py`, not by
 anyone remembering to check.
 
+## Deployment
+
+The service deploys to Vercel as **its own project**, separate from the storefront — not as a
+Vercel Service bundled with the app. A Service shares one deployment and one rollback with the
+frontend, which would undo the independent deploys this repository exists to get.
+
+### How Vercel finds the app
+
+Vercel detects FastAPI from the dependency declared in `pyproject.toml`, then looks for the
+application in a fixed set of filenames. [`app.py`](app.py) at the root is that file: it
+re-exports the ASGI app from `src/catalog_ai/api/app.py` and adds nothing of its own. There is
+no `requirements.txt` — `pyproject.toml` is read directly, so the dependency list stays in one
+place. `requires-python = ">=3.12"` selects the Python version, which is also Vercel's default.
+
+[`vercel.json`](vercel.json) sets `maxDuration` to 300 s on that entrypoint. A run abandons
+itself at 120 s, so this is headroom rather than a limit the service leans on: 300 s is already
+the default on every plan, and the setting is here to keep the ceiling explicit if a plan or an
+entrypoint ever changes.
+
+### Variables to set on the project
+
+| Variable | Value |
+|----------|-------|
+| `ANTHROPIC_API_KEY` | The real credential. |
+| `CATALOG_AI_MODEL` | Optional; defaults to `claude-sonnet-5-6`. |
+| `CATALOG_AI_CORS_ORIGINS` | **Required in production** — the storefront's real origins, comma-separated. |
+| `GEMINI_API_KEY` | Only if images should be generated. **This is the one that bills per image.** |
+
+`CATALOG_AI_CORS_ORIGINS` stops being optional once the panel is live: unset permits no
+cross-origin request at all, so every call from the browser fails. Leaving `GEMINI_API_KEY`
+unset stays a deliberate, supported state — the service still generates text, and `/health`
+reports `image_generation_available: false`.
+
+On the storefront's own project, `NEXT_PUBLIC_CATALOG_AI_URL` takes this service's origin with
+no path (its client appends `/v1/product-content` itself), and `NEXT_PUBLIC_AI_PANEL_DISABLED`
+has to be cleared before the panel appears at all.
+
+### Open: the endpoint is unauthenticated
+
+The storefront panel calls this service straight from the browser, so the URL ships inside the
+app's JavaScript and `POST /v1/product-content` can be called by anyone who reads it. Every
+call spends money. CORS does not prevent that — it restrains browsers on other origins and
+nothing else. Closing it changes [`contracts/product-content.md`](contracts/product-content.md)
+and both repositories, so it is tracked as its own work item instead of riding along with the
+deployment config.
+
 ## Status
 
 Running, with its first AI feature shipped. The skeleton is in place — layered structure,
