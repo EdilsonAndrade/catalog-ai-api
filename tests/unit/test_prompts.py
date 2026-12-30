@@ -9,6 +9,7 @@ The two real prompt files are loaded by name here, which is what makes "the file
 empty" an assertion the suite makes on every run rather than something a reviewer has to check.
 """
 
+import re
 from pathlib import Path
 
 import pytest
@@ -39,7 +40,9 @@ def test_each_real_prompt_loads_as_non_empty_text(name: str) -> None:
 
     assert text.strip(), f"{name} is empty; an empty system instruction is worse than none"
     # The version belongs in the filename, so a changed prompt is a new file and a readable diff.
-    assert name.endswith(".v1")
+    # Any version will do — what matters is that there is one. Pinning this to `.v1` would mean
+    # the first real revision of a prompt fails a test that was never about the number.
+    assert re.search(r"\.v\d+$", name), f"{name} has no version in its filename"
     assert (PROMPTS_DIR / f"{name}.md").is_file()
 
 
@@ -109,3 +112,37 @@ def test_the_measurement_prompt_forbids_every_invented_scale_reference() -> None
     for forbidden in ("trena", "régua", "fita métrica", "moeda", "mão"):
         assert forbidden in text, f"the prompt should name {forbidden!r} as forbidden"
     assert "sem objeto de comparação" in text
+
+
+# The seller asked for this on 2026-12-30: buyers react badly to "impresso em 3D" in a listing,
+# so the sales text must not name the manufacturing process at all. It is a prompt rule, which
+# makes it the easiest kind of rule to lose in a later edit — hence a test on the file itself.
+PROCESS_WORDS = ("impresso em 3d", "impressão 3d", "filamento", "pla")
+
+
+@pytest.mark.parametrize("name", [FACTS_PROMPT, DESCRIPTION_PROMPT])
+def test_the_text_prompts_forbid_naming_the_manufacturing_process(name: str) -> None:
+    text = load_prompt(name).lower()
+
+    # The rule has to be stated, not merely implied by the absence of the words.
+    assert "processo de fabricação" in text or "não cite o processo" in text, (
+        f"{name} must tell the model not to name the manufacturing process"
+    )
+    for word in PROCESS_WORDS:
+        # `\b` so "pla" does not match inside "plano" and pass by accident.
+        assert re.search(rf"\b{re.escape(word)}\b", text), (
+            f"{name} should name '{word}' as something to avoid, so the model recognises it"
+        )
+
+
+@pytest.mark.parametrize("name", [FACTS_PROMPT, DESCRIPTION_PROMPT])
+def test_no_worked_example_still_shows_the_process_as_good_writing(name: str) -> None:
+    """The examples are what the model copies, so a "good" one naming 3D would defeat the rule."""
+    for line in load_prompt(name).splitlines():
+        lowered = line.lower()
+        if not lowered.startswith("**bom:**"):
+            continue
+        for word in PROCESS_WORDS:
+            assert not re.search(rf"\b{re.escape(word)}\b", lowered), (
+                f"{name} offers '{line.strip()}' as good writing"
+            )

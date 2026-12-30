@@ -12,6 +12,7 @@ Everything here is a pure function or a model validator: no provider, no network
 import pytest
 from pydantic import ValidationError
 
+from catalog_ai.application.errors import SAFE_IMAGE_FAILURE_MESSAGE
 from catalog_ai.domain.product_content import (
     Dimensions,
     DimensionSource,
@@ -335,3 +336,69 @@ def test_the_marketplace_warning_starts_above_six(count: int, expected: bool) ->
     """Mercado Livre carries six per listing; at exactly six nothing is lost, so nothing warns."""
     assert warns_about_marketplace_limit(count) is expected
     assert MARKETPLACE_PHOTO_WARNING_THRESHOLD == 6
+
+
+# --------------------------------------------------------------------------------------
+# The seller-facing messages: T041. FR-024, FR-026.
+# --------------------------------------------------------------------------------------
+
+
+def _message_for(call: object) -> str:
+    """The Portuguese the seller actually reads for a refusal."""
+    with pytest.raises(RequestRejected) as raised:
+        call()  # type: ignore[operator]
+    return raised.value.error.message
+
+
+class TestTheMessagesTheSellerReads:
+    """Each names the part of the run it is about, in Portuguese, without jargon.
+
+    Asserted as properties rather than as exact strings: pinning the wording would make every
+    copy edit a failing test, while what actually matters is that the seller can tell *which*
+    part went wrong and what to do about it.
+    """
+
+    @pytest.mark.parametrize(
+        ("message", "must_mention"),
+        [
+            (_message_for(lambda: resolve_scene_count(12)), "imagens"),
+            (_message_for(lambda: resolve_parts(False, False, False)), "gerar"),
+            (SAFE_IMAGE_FAILURE_MESSAGE, "imagens"),
+        ],
+    )
+    def test_each_message_names_what_it_is_about(self, message: str, must_mention: str) -> None:
+        assert must_mention in message.lower()
+
+    @pytest.mark.parametrize(
+        "message",
+        [
+            _message_for(lambda: resolve_scene_count(2)),
+            _message_for(lambda: resolve_parts(False, False, False)),
+            SAFE_IMAGE_FAILURE_MESSAGE,
+        ],
+    )
+    def test_each_message_is_a_readable_portuguese_sentence(self, message: str) -> None:
+        assert message
+        assert message[0].isupper(), "a message shown to a person starts as a sentence does"
+        assert message.endswith((".", "!", "?"))
+        # No identifier, no snake_case code, no English leaking through.
+        assert "_" not in message
+        assert not any(word in message.lower() for word in ("error", "failed", "none", "null"))
+
+    def test_the_count_message_states_the_range_rather_than_only_refusing(self) -> None:
+        """A refusal the seller cannot act on is a dead end."""
+        message = _message_for(lambda: resolve_scene_count(99))
+
+        assert str(MIN_SCENE_IMAGES) in message
+        assert str(MAX_SCENE_IMAGES) in message
+
+    def test_the_image_failure_message_says_the_text_survived(self) -> None:
+        """FR-026: the seller must not think the whole run collapsed and start again."""
+        assert "texto" in SAFE_IMAGE_FAILURE_MESSAGE.lower()
+        assert "aplicad" in SAFE_IMAGE_FAILURE_MESSAGE.lower()
+
+    def test_the_nothing_requested_message_lists_what_can_be_asked_for(self) -> None:
+        message = _message_for(lambda: resolve_parts(False, False, False))
+
+        for part in ("imagens", "texto", "objeç"):
+            assert part in message.lower()

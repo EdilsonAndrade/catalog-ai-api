@@ -20,14 +20,25 @@ from typing import Any
 from fastapi.testclient import TestClient
 from PIL import Image
 
-from catalog_ai.domain.product_content import RESULT_EVENT_ORDER, ErrorCode, EventName
+from catalog_ai.domain.product_content import (
+    RESULT_EVENT_ORDER,
+    Dimensions,
+    DimensionSource,
+    ErrorCode,
+    EventName,
+)
 from catalog_ai.domain.product_image import (
     DEFAULT_SCENE_IMAGES,
     MAX_IMAGE_BYTES,
     OUTPUT_EDGE_PX,
 )
 from catalog_ai.infrastructure.settings import Settings
-from tests.fakes import FakeProductContentLlm, FakeProductImageLlm, tiny_png
+from tests.fakes import (
+    PROVIDER_ERROR_TEXT,
+    FakeProductContentLlm,
+    FakeProductImageLlm,
+    tiny_png,
+)
 
 ENDPOINT = "/v1/product-content"
 JPEG = b"\xff\xd8\xff\xe0" + b"\x00" * 128
@@ -59,6 +70,7 @@ def _post(
     generate_images: bool | None = True,
     generate_text: bool | None = None,
     generate_objections: bool | None = None,
+    image_count: int | None = None,
 ) -> Any:
     """One request, with each switch sent only when it is not `None`.
 
@@ -80,6 +92,8 @@ def _post(
     }
     if note is not None:
         data["note"] = note
+    if image_count is not None:
+        data["image_count"] = str(image_count)
     return client.post(ENDPOINT, files=files, data=data)
 
 
@@ -353,3 +367,218 @@ def test_a_run_that_asks_for_nothing_is_refused_without_touching_a_provider(
 
     assert content.calls == []
     assert images.attempts == []
+
+
+def test_requested_count_is_honoured(
+    make_settings: Callable[..., Settings],
+    make_client: Callable[..., TestClient],
+) -> None:
+    """User Story 4 over HTTP: ask for five, get five, and be told five were asked for."""
+    images = FakeProductImageLlm()
+    client = make_client(make_settings(), content_llm=FakeProductContentLlm(), image_llm=images)
+
+    response = _post(client, image_count=5, note="Suporte de headset preto fosco.")
+
+    assert response.status_code == 200
+    assert len(_payloads(response.text, EventName.IMAGE)) == 5
+
+    summary = _payloads(response.text, EventName.IMAGE_SUMMARY)[0]
+    assert summary["requested"] == 5
+    assert summary["delivered"] == 5
+    assert len(images.attempts) == 5
+
+    # Every position in the set arrives exactly once, whatever order they finished in.
+    positions = sorted(image["position"] for image in _payloads(response.text, EventName.IMAGE))
+    assert positions == [0, 1, 2, 3, 4]
+
+
+def test_a_count_outside_the_range_is_refused_without_spending_anything(
+    make_settings: Callable[..., Settings],
+    make_client: Callable[..., TestClient],
+) -> None:
+    """User Story 4's other half: the refusal is plain, and free."""
+    content = FakeProductContentLlm()
+    images = FakeProductImageLlm()
+    client = make_client(make_settings(), content_llm=content, image_llm=images)
+
+    response = _post(client, image_count=12)
+
+    assert response.status_code == 400
+    assert response.json()["code"] == ErrorCode.INVALID_IMAGE_COUNT.value
+    assert content.calls == []
+    assert images.attempts == []
+
+
+def test_measurement_image_only_when_the_size_is_real(
+    make_settings: Callable[..., Settings],
+    make_client: Callable[..., TestClient],
+) -> None:
+    """User Story 5 over HTTP, both halves, because the rule is "only when".
+
+    A stated size produces one measurement image on top of the scene images, and the summary
+    says so. No size at all produces none, and the summary says that too -- which is the only
+    way a panel can tell "there is no measurement image" from "it failed".
+    """
+    with_size = FakeProductImageLlm()
+    client = make_client(
+        make_settings(),
+        content_llm=FakeProductContentLlm(
+            dimensions=Dimensions(
+                length_cm=10, width_cm=15, height_cm=20, source=DimensionSource.PROMPT
+            )
+        ),
+        image_llm=with_size,
+    )
+
+    response = _post(client, note="Mede 10 x 15 x 20 cm.")
+
+    assert response.status_code == 200
+    images = _payloads(response.text, EventName.IMAGE)
+    kinds = [image["kind"] for image in images]
+    assert kinds.count("scene") == DEFAULT_SCENE_IMAGES
+    assert kinds.count("measurement") == 1, "the measurement image rides on top of the scenes"
+
+    summary = _payloads(response.text, EventName.IMAGE_SUMMARY)[0]
+    assert summary["measurement_included"] is True
+    assert summary["requested"] == DEFAULT_SCENE_IMAGES
+    assert summary["delivered"] == DEFAULT_SCENE_IMAGES + 1
+
+    # The same request with nothing to go on gets no measurement image at all.
+    without_size = FakeProductImageLlm()
+    client = make_client(
+        make_settings(), content_llm=FakeProductContentLlm(), image_llm=without_size
+    )
+
+    response = _post(client, note="Suporte de headset preto fosco.")
+
+    assert response.status_code == 200
+    dimensions = _payloads(response.text, EventName.DIMENSIONS)[0]
+    assert dimensions["source"] == "unknown"
+    assert all(image["kind"] == "scene" for image in _payloads(response.text, EventName.IMAGE))
+    assert _payloads(response.text, EventName.IMAGE_SUMMARY)[0]["measurement_included"] is False
+
+
+def test_a_size_known_only_in_part_still_yields_a_measurement_image(
+    make_settings: Callable[..., Settings],
+    make_client: Callable[..., TestClient],
+) -> None:
+    """The 2026-12-29 amendment, end to end: "20cm de altura" is enough to draw."""
+    client = make_client(
+        make_settings(),
+        content_llm=FakeProductContentLlm(
+            dimensions=Dimensions(height_cm=20, source=DimensionSource.PROMPT)
+        ),
+        image_llm=FakeProductImageLlm(),
+    )
+
+    response = _post(client, note="este produto tem 20cm de altura")
+
+    assert response.status_code == 200
+    kinds = [image["kind"] for image in _payloads(response.text, EventName.IMAGE)]
+    assert kinds.count("measurement") == 1
+    assert _payloads(response.text, EventName.IMAGE_SUMMARY)[0]["measurement_included"] is True
+
+
+def test_image_failure_keeps_the_text(
+    make_settings: Callable[..., Settings],
+    make_client: Callable[..., TestClient],
+) -> None:
+    """User Story 6 over HTTP: the images fail, and the seller keeps everything else.
+
+    This is the promise the whole feature rests on commercially -- a seller who paid for a
+    generation and lost their title because a picture failed would stop using the panel.
+    """
+    images = FakeProductImageLlm(fail_variations={0, 1, 2})
+    client = make_client(make_settings(), content_llm=FakeProductContentLlm(), image_llm=images)
+
+    response = _post(client, note="Suporte de headset preto fosco.")
+
+    assert response.status_code == 200, "the status was decided by the titles, long before"
+    frames = _frames(response.text)
+    names = [name for name, _ in frames]
+
+    # Every text result arrived, in the order the contract fixes.
+    known = {event.value for event in RESULT_EVENT_ORDER}
+    text_only = [name for name in names if name in known and name != EventName.DONE.value]
+    collapsed = [
+        name for index, name in enumerate(text_only) if index == 0 or text_only[index - 1] != name
+    ]
+    assert collapsed == [event.value for event in RESULT_EVENT_ORDER if event is not EventName.DONE]
+
+    # And the failure is named, in the seller's language, as the images and not the run.
+    assert names[-1] == EventName.ERROR.value
+    error = _payloads(response.text, EventName.ERROR)[0]
+    assert error["code"] == ErrorCode.IMAGE_PROVIDER_FAILED.value
+    assert error["status"] == 502
+    assert "imagens" in error["message"].lower()
+    assert "texto" in error["message"].lower(), "the message must say what survived"
+
+    # An error ends the run: no `done` follows it.
+    assert EventName.DONE.value not in names
+    # Each image was attempted exactly twice -- once, then the single retry.
+    assert [images.attempts_for(position) for position in range(DEFAULT_SCENE_IMAGES)] == [2, 2, 2]
+
+    # Nothing of the provider's own words reached the seller.
+    assert PROVIDER_ERROR_TEXT not in response.text
+
+
+def test_one_image_failing_costs_only_that_image(
+    make_settings: Callable[..., Settings],
+    make_client: Callable[..., TestClient],
+) -> None:
+    """FR-025a end to end: the survivors arrive, and the shortfall is stated plainly."""
+    images = FakeProductImageLlm(fail_variations={1})
+    client = make_client(make_settings(), content_llm=FakeProductContentLlm(), image_llm=images)
+
+    response = _post(client, note="Suporte de headset preto fosco.")
+
+    assert response.status_code == 200
+    delivered = _payloads(response.text, EventName.IMAGE)
+    assert len(delivered) == DEFAULT_SCENE_IMAGES - 1
+
+    summary = _payloads(response.text, EventName.IMAGE_SUMMARY)[0]
+    assert (summary["requested"], summary["delivered"]) == (DEFAULT_SCENE_IMAGES, 2)
+    # The run finished: a missing photograph is a shortfall, not a failure.
+    assert _names(response.text)[-1] == EventName.DONE.value
+
+
+def test_images_and_text_in_one_run(
+    make_settings: Callable[..., Settings],
+    make_client: Callable[..., TestClient],
+) -> None:
+    """User Story 3's service half: one run carries everything the one click applies.
+
+    The panel applies the text and the chosen photographs together, which is only possible
+    because a single run produces both. This asserts the service side of that: one request,
+    one stream, both kinds of result, in the agreed order.
+    """
+    client = make_client(
+        make_settings(),
+        content_llm=FakeProductContentLlm(),
+        image_llm=FakeProductImageLlm(),
+    )
+
+    response = _post(client, note="Suporte de headset preto fosco.")
+
+    assert response.status_code == 200
+    names = _names(response.text)
+
+    # Everything the seller is about to apply came from this one run.
+    assert EventName.TITLES.value in names
+    assert EventName.DESCRIPTION.value in names
+    assert EventName.OBJECTIONS.value in names
+    assert names.count(EventName.IMAGE.value) == DEFAULT_SCENE_IMAGES
+    assert names[-1] == EventName.DONE.value
+
+    # Every image is whole and usable the moment it arrives -- the panel shows them as they
+    # come, so an image that needed a later event to be complete would break that.
+    for payload in _payloads(response.text, EventName.IMAGE):
+        assert set(payload) == {"kind", "position", "media_type", "data_base64"}
+        raw = base64.b64decode(payload["data_base64"], validate=True)
+        assert len(raw) <= MAX_IMAGE_BYTES
+        with Image.open(BytesIO(raw)) as decoded:
+            decoded.load()
+            assert decoded.size == (OUTPUT_EDGE_PX, OUTPUT_EDGE_PX)
+
+    # The text is complete before the first image, so the panel can show it straight away.
+    assert names.index(EventName.OBJECTIONS.value) < names.index(EventName.IMAGE.value)

@@ -10,6 +10,7 @@ prompt rather than a string, the configured model rather than a literal, and eve
 the order it arrived.
 """
 
+import logging
 from collections.abc import Callable, Sequence
 from typing import Any
 
@@ -26,7 +27,7 @@ from catalog_ai.infrastructure.prompts import (
     SCENE_IMAGE_PROMPT,
     load_prompt,
 )
-from catalog_ai.infrastructure.settings import Settings
+from catalog_ai.infrastructure.settings import DEFAULT_IMAGE_MODEL, Settings
 from tests.fakes import tiny_png
 
 pytestmark = pytest.mark.anyio
@@ -107,7 +108,7 @@ def _photos(count: int = 2) -> list[Photo]:
 
 
 def _settings(**overrides: Any) -> Settings:
-    return Settings(_env_file=None, GEMINI_API_KEY="AIza-placeholder", **overrides)
+    return Settings(_env_file=None, **{"GEMINI_API_KEY": "AIza-placeholder", **overrides})
 
 
 async def test_an_image_comes_back_as_the_providers_own_bytes(
@@ -294,3 +295,58 @@ async def test_the_client_is_built_once_and_reused(
 
     assert built == ["AIza-placeholder"]
     assert len(models.calls) == 3
+
+
+# --------------------------------------------------------------------------------------
+# T044: what the log says, and what it must never say. FR-029, Principle III.
+# --------------------------------------------------------------------------------------
+
+SECRET = "AIza-this-must-never-appear-anywhere"
+
+
+async def test_the_log_records_the_run_without_recording_a_secret(
+    install_stub: Callable[..., _StubModels],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """FR-029: inputs, outcome and timing -- and no credential, no note of the seller's.
+
+    Asserted against the whole captured log rather than a chosen line, because a secret
+    leaking from *any* line is the failure, including one added later.
+    """
+    caplog.set_level(logging.INFO)
+    install_stub()
+    note = "Suporte de headset preto fosco, com uma trena do lado."
+
+    await GeminiImages(_settings(GEMINI_API_KEY=SECRET)).generate_image(
+        _photos(), note, ImageKind.SCENE, 0
+    )
+
+    logged = caplog.text
+
+    # What a reader needs in order to debug a run.
+    assert "image request" in logged
+    assert "image received" in logged
+    assert DEFAULT_IMAGE_MODEL in logged
+    assert "took=" in logged, "a per-image timing is what makes a slow provider visible"
+
+    # What must never be in a log, which more people read than ever read a response body.
+    assert SECRET not in logged
+    assert note not in logged, "what the seller wrote about their own product is theirs"
+    # Its length stands in for its text, which is enough to debug a malformed instruction.
+    assert f"instruction_length={len(note)}" in logged
+
+
+async def test_a_failing_run_logs_no_secret_either(
+    install_stub: Callable[..., _StubModels],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The failure path is the one that tends to print more than it meant to."""
+    caplog.set_level(logging.INFO)
+    install_stub(_response_without_image)
+
+    with pytest.raises(ImageProviderFailure):
+        await GeminiImages(_settings(GEMINI_API_KEY=SECRET)).generate_image(
+            _photos(), "", ImageKind.MEASUREMENT, 0
+        )
+
+    assert SECRET not in caplog.text

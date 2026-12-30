@@ -16,18 +16,32 @@ where a plain studio shot does not. Hence the quality ladder rather than one fix
 import logging
 from io import BytesIO
 
-from PIL import Image, UnidentifiedImageError
+from PIL import Image, ImageDraw, ImageFont, UnidentifiedImageError
 
 from catalog_ai.application.errors import ImageProviderFailure
 from catalog_ai.domain.product_image import (
     JPEG_QUALITY_LADDER,
     OUTPUT_EDGE_PX,
+    MeasurementOverlay,
     fits_byte_ceiling,
 )
 
 logger = logging.getLogger(__name__)
 
 _WHITE = (255, 255, 255)
+
+# The overlay's geometry, fixed rather than measured. research.md §4: the generation prompt asks
+# for the product centred with a clear margin on a plain background, so the lines can sit at
+# known insets without detecting the product's outline -- which, got wrong, would draw a line
+# across the very thing the image exists to show.
+_INSET = 64
+_LINE_WIDTH = 4
+_TICK = 18
+_DEPTH_RUN = 130
+_LABEL_GAP = 16
+_FONT_SIZE = 44
+_STROKE = 3
+_INK = (24, 24, 24)
 
 
 def normalise(data: bytes) -> bytes | None:
@@ -43,10 +57,102 @@ def normalise(data: bytes) -> bytes | None:
         ImageProviderFailure: the bytes are not a decodable image at all. That *is* a provider
             failure -- it answered with something that is not a picture.
     """
+    with _prepared(data) as image:
+        return _encode_within_the_ceiling(image)
+
+
+def draw_measurement_overlay(data: bytes, overlay: MeasurementOverlay) -> bytes | None:
+    """The measurement image: the clean photograph with its dimension figures drawn on.
+
+    The second half of research.md §4's two-step design. The model produced the photograph; the
+    figures are drawn here, in code, from the measurements the run already established. That is
+    what makes FR-041 absolute rather than hopeful: an image model asked to write "20 cm" can
+    write "2O cm", and a wrong measurement on a listing is the invented size this whole feature
+    exists to prevent.
+
+    Only the dimensions in `overlay` are drawn. A `None` label leaves that line out entirely
+    rather than drawing a line with no figure, so a product known only by its height gets one
+    line (FR-021, FR-041).
+
+    Deterministic: the same photograph and the same measurements produce the same bytes, which
+    is what lets a test assert the result without a model.
+
+    Returns `None` on the same condition as `normalise`, and raises the same failure.
+    """
+    with _prepared(data) as image:
+        _draw_dimension_lines(image, overlay)
+        return _encode_within_the_ceiling(image)
+
+
+def _prepared(data: bytes) -> Image.Image:
+    """Provider bytes as a square `OUTPUT_EDGE_PX` RGB image, ready to draw on or encode.
+
+    Shared by both entry points so the measurement image and a scene image are the same shape
+    and go through the same checks -- the overlay is the only difference between them.
+    """
     with _decoded(data) as source:
         squared = _centre_square(source)
-        resized = squared.resize((OUTPUT_EDGE_PX, OUTPUT_EDGE_PX), Image.Resampling.LANCZOS)
-        return _encode_within_the_ceiling(resized)
+        return squared.resize((OUTPUT_EDGE_PX, OUTPUT_EDGE_PX), Image.Resampling.LANCZOS)
+
+
+def _draw_dimension_lines(image: Image.Image, overlay: MeasurementOverlay) -> None:
+    """Draw a line and its figure for each established dimension, in place.
+
+    Width runs along the bottom, height up the left side, and depth as a short diagonal from
+    the corner where they meet -- the arrangement a buyer already recognises from marketplace
+    listings. Every figure is drawn with a white outline so it stays legible over a dark scene
+    as well as a light one.
+    """
+    draw = ImageDraw.Draw(image)
+    font = ImageFont.load_default(size=_FONT_SIZE)
+    far = OUTPUT_EDGE_PX - _INSET
+
+    if overlay.width_label is not None:
+        draw.line([(_INSET, far), (far, far)], fill=_INK, width=_LINE_WIDTH)
+        _ticks(draw, [(_INSET, far), (far, far)], vertical=True)
+        _figure(draw, overlay.width_label, (OUTPUT_EDGE_PX // 2, far - _LABEL_GAP), "ms", font)
+
+    if overlay.height_label is not None:
+        draw.line([(_INSET, _INSET), (_INSET, far)], fill=_INK, width=_LINE_WIDTH)
+        _ticks(draw, [(_INSET, _INSET), (_INSET, far)], vertical=False)
+        _figure(
+            draw,
+            overlay.height_label,
+            (_INSET + _LABEL_GAP, OUTPUT_EDGE_PX // 2),
+            "lm",
+            font,
+        )
+
+    if overlay.depth_label is not None:
+        # Into the scene from the corner the other two share, which is how depth is shown when
+        # a photograph has no third axis to run along.
+        end = far - _DEPTH_RUN
+        draw.line([(far, far), (end, end)], fill=_INK, width=_LINE_WIDTH)
+        # Beyond the far end of the diagonal rather than beside its middle: a label placed at
+        # the midpoint is crossed by the line it belongs to, which looked like a strikethrough.
+        _figure(draw, overlay.depth_label, (end - _LABEL_GAP, end - _LABEL_GAP), "rs", font)
+
+
+def _ticks(draw: ImageDraw.ImageDraw, ends: list[tuple[int, int]], *, vertical: bool) -> None:
+    """The short end caps that make a line read as a measurement rather than a border."""
+    for x, y in ends:
+        if vertical:
+            draw.line([(x, y - _TICK), (x, y + _TICK)], fill=_INK, width=_LINE_WIDTH)
+        else:
+            draw.line([(x - _TICK, y), (x + _TICK, y)], fill=_INK, width=_LINE_WIDTH)
+
+
+def _figure(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    at: tuple[int, int],
+    anchor: str,
+    font: ImageFont.ImageFont | ImageFont.FreeTypeFont,
+) -> None:
+    """One figure, outlined in white so it survives whatever the model put behind it."""
+    draw.text(
+        at, text, font=font, fill=_INK, anchor=anchor, stroke_width=_STROKE, stroke_fill=_WHITE
+    )
 
 
 def _decoded(data: bytes) -> Image.Image:

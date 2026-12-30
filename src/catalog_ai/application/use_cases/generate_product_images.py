@@ -32,9 +32,19 @@ from catalog_ai.domain.product_image import (
     GeneratedImage,
     ImageKind,
     ImageRequest,
+    MeasurementOverlay,
+    image_budget_seconds,
 )
 
 logger = logging.getLogger(__name__)
+
+OverlayFn = Callable[[bytes, MeasurementOverlay], bytes | None]
+"""Draw the measurement figures over a clean photograph, then encode it.
+
+Injected for the same reason as `normalise`, and with the same shape: `None` means the result
+could not be brought under the byte ceiling, and `ImageProviderFailure` means the provider's
+bytes were not a picture at all.
+"""
 
 NormaliseFn = Callable[[bytes], bytes | None]
 """Square, resize and JPEG-encode provider bytes, or return None if they cannot fit.
@@ -52,6 +62,7 @@ async def generate_product_images(
     request: ImageRequest,
     *,
     normalise: NormaliseFn,
+    draw_overlay: OverlayFn | None = None,
     concurrency: int,
 ) -> AsyncIterator[GeneratedImage]:
     """Produce the requested scene images, yielding each as it is finished.
@@ -64,6 +75,15 @@ async def generate_product_images(
     under the byte ceiling, is simply not yielded. The caller counts what arrived against what
     was asked for -- that count is what `image_summary` reports (FR-025a).
 
+    When `request.overlay` is set, one measurement image is produced **in addition to** the
+    scene images (FR-019, FR-020). It is started alongside them rather than after, so it costs
+    the run no extra time, and it carries position `scene_count` -- the next one up, so the
+    panel's ordering by position puts it last without a special case.
+
+    `draw_overlay` is required whenever `request.overlay` is set; a request carrying figures
+    with nothing able to draw them is a wiring mistake and raises rather than quietly producing
+    a scene image where a measurement image was promised.
+
     Raises:
         ImageProviderFailure: never raised per image. Only the caller decides that producing
             nothing at all is a failure; this generator reports it by yielding nothing.
@@ -72,13 +92,18 @@ async def generate_product_images(
     limiter = asyncio.Semaphore(concurrency)
 
     logger.info(
-        "image run starting: scenes=%d, photos=%d, concurrency=%d, instruction_length=%d",
+        "image run starting: scenes=%d, measurement=%s, photos=%d, concurrency=%d, "
+        "instruction_length=%d",
         request.scene_count,
+        request.overlay is not None,
         len(photos),
         concurrency,
         # The instruction's length, never its text.
         len(request.scene_instruction),
     )
+
+    if request.overlay is not None and draw_overlay is None:
+        raise ValueError("a request carrying measurement figures needs a way to draw them")
 
     tasks = [
         asyncio.create_task(
@@ -96,10 +121,52 @@ async def generate_product_images(
         for position in range(request.scene_count)
     ]
 
+    if request.overlay is not None and draw_overlay is not None:
+        overlay = request.overlay
+        tasks.append(
+            asyncio.create_task(
+                _one_image(
+                    images,
+                    photos,
+                    # Deliberately not the seller's note: the measurement image wants a clean
+                    # photograph on a plain background, and a note asking for a mossy rock
+                    # would put the dimension lines over one.
+                    "",
+                    ImageKind.MEASUREMENT,
+                    request.scene_count,
+                    normalise=lambda raw: draw_overlay(raw, overlay),
+                    limiter=limiter,
+                ),
+                name="measurement-image",
+            )
+        )
+
     delivered = 0
+    budget = image_budget_seconds(request.scene_count)
     try:
+        # One deadline over the whole image part (FR-023), applied per wait rather than once
+        # around the loop. A single `asyncio.timeout` spanning these `yield` statements would
+        # arm a cancellation that fires while this generator is suspended -- and the task it
+        # would cancel is then whatever the consumer is doing, which is Starlette writing to a
+        # socket, not this run. Per wait, the cancellation can only land on this module's own
+        # `await`. The ceiling is the same either way.
+        deadline = started + budget
         for completed in asyncio.as_completed(tasks):
-            image = await completed
+            try:
+                async with asyncio.timeout(deadline - time.monotonic()):
+                    image = await completed
+            except TimeoutError:
+                # Whatever finished before the deadline has already been yielded and is kept:
+                # the budget running out is a shortfall to report, not a reason to throw away
+                # good photographs (FR-025a).
+                logger.warning(
+                    "image run passed its %ds budget with %d of %d delivered; keeping those",
+                    budget,
+                    delivered,
+                    len(tasks),
+                )
+                break
+
             if image is not None:
                 delivered += 1
                 yield image
@@ -112,10 +179,11 @@ async def generate_product_images(
         await asyncio.gather(*tasks, return_exceptions=True)
 
     logger.info(
-        "image run finished in %.2fs: requested=%d, delivered=%d",
+        "image run finished in %.2fs: requested=%d, delivered=%d, attempted=%d",
         time.monotonic() - started,
         request.scene_count,
         delivered,
+        len(tasks),
     )
 
 

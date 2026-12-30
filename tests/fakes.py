@@ -261,6 +261,14 @@ class FakeProductImageLlm:
         self.failure_reason = failure_reason
 
         self.attempts: list[tuple[ImageKind, int]] = []
+        self.completed: list[tuple[ImageKind, int]] = []
+        """Calls that ran all the way to an answer.
+
+        Separate from `attempts`, which is recorded on the way in: the difference between
+        the two is what a test needs to assert that an abandoned run really stopped work
+        rather than merely stopped reading it.
+        """
+
         self.instructions: list[str] = []
         self.photo_batches: list[tuple[Photo, ...]] = []
 
@@ -292,6 +300,8 @@ class FakeProductImageLlm:
             raise ProviderFailure(self.failure_reason)
 
         if variation in self.undecodable_variations:
+            self.completed.append((kind, variation))
             return b"this is not an image at all"
 
+        self.completed.append((kind, variation))
         return self.image

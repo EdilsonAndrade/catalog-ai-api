@@ -21,9 +21,11 @@ def health(settings: SettingsDep) -> HealthResponse:
     status = get_service_status(
         release=get_release(),
         provider_credential_configured=settings.provider_credential_configured,
+        image_provider_configured=settings.image_provider_configured,
     )
     return HealthResponse(
         status=status.status,
         version=status.release,
         anthropic_api_key_configured=status.provider_credential_configured,
+        image_generation_available=status.image_provider_configured,
     )

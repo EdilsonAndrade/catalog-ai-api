@@ -19,10 +19,10 @@ Resolved from this file rather than from the working directory, so the service f
 whether it was started by `make dev`, by uvicorn from another directory, or by pytest.
 """
 
-FACTS_PROMPT = "product_content_facts.pt-BR.v1"
+FACTS_PROMPT = "product_content_facts.pt-BR.v2"
 """First call: titles, dimensions and objections, as one strict tool call."""
 
-DESCRIPTION_PROMPT = "product_content_description.pt-BR.v1"
+DESCRIPTION_PROMPT = "product_content_description.pt-BR.v2"
 """Second call: the description, streamed."""
 
 SCENE_IMAGE_PROMPT = "product_image_scene.pt-BR.v1"

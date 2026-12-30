@@ -185,6 +185,35 @@ class ImageSummary(_Strict):
         return self
 
 
+class MeasurementOverlay(_Strict):
+    """The figures to draw on the measurement image, already formatted.
+
+    Built only by `overlay_for`, never directly from a model's answer. That is what makes FR-041
+    structural: the labels are derived from the same `Dimensions` the `dimensions` event carries,
+    so the two cannot disagree, and no drawn number can be a model's hallucination.
+
+    A label is `None` when that dimension was not established, and the drawing step leaves that
+    line out altogether (FR-021, FR-041, amended 2026-12-29). `None` rather than `""` so a gap
+    cannot be confused with an empty figure, and so that drawing an unestablished dimension is a
+    type error rather than a blank line on a published photograph.
+    """
+
+    width_label: Annotated[str, Field(min_length=1)] | None = None
+    height_label: Annotated[str, Field(min_length=1)] | None = None
+    depth_label: Annotated[str, Field(min_length=1)] | None = None
+
+    @model_validator(mode="after")
+    def _at_least_one_figure_is_drawn(self) -> "MeasurementOverlay":
+        """An overlay with nothing to draw must not exist: `overlay_for` returns `None` instead.
+
+        Without this the measurement image could be produced as a plain photograph carrying no
+        figures at all, which is a wasted image and a silent failure of the thing it is for.
+        """
+        if not (self.width_label or self.height_label or self.depth_label):
+            raise ValueError("a measurement overlay must carry at least one figure")
+        return self
+
+
 class ImageRequest(_Strict):
     """What the seller asked of the image part of a run.
 
@@ -198,6 +227,17 @@ class ImageRequest(_Strict):
         DEFAULT_SCENE_IMAGES
     )
     scene_instruction: str = ""
+
+    overlay: MeasurementOverlay | None = None
+    """The measurement image's figures, or `None` for no measurement image.
+
+    Already resolved by `overlay_for` rather than carried as raw `Dimensions`, so by the time a
+    request exists the question "is there a measurement image?" has one answer and the figures
+    are settled. FR-020: it is produced on top of `scene_count`, never counted against it.
+
+    This is why `MeasurementOverlay` is defined above `ImageRequest` rather than beside the rule
+    that builds it -- Pydantic evaluates the annotation when the class is created.
+    """
 
 
 class GenerationParts(_Strict):
@@ -229,35 +269,6 @@ class GenerationParts(_Strict):
         entirely and the run costs nothing from that provider.
         """
         return self.text or self.objections
-
-
-class MeasurementOverlay(_Strict):
-    """The figures to draw on the measurement image, already formatted.
-
-    Built only by `overlay_for`, never directly from a model's answer. That is what makes FR-041
-    structural: the labels are derived from the same `Dimensions` the `dimensions` event carries,
-    so the two cannot disagree, and no drawn number can be a model's hallucination.
-
-    A label is `None` when that dimension was not established, and the drawing step leaves that
-    line out altogether (FR-021, FR-041, amended 2026-12-29). `None` rather than `""` so a gap
-    cannot be confused with an empty figure, and so that drawing an unestablished dimension is a
-    type error rather than a blank line on a published photograph.
-    """
-
-    width_label: Annotated[str, Field(min_length=1)] | None = None
-    height_label: Annotated[str, Field(min_length=1)] | None = None
-    depth_label: Annotated[str, Field(min_length=1)] | None = None
-
-    @model_validator(mode="after")
-    def _at_least_one_figure_is_drawn(self) -> "MeasurementOverlay":
-        """An overlay with nothing to draw must not exist: `overlay_for` returns `None` instead.
-
-        Without this the measurement image could be produced as a plain photograph carrying no
-        figures at all, which is a wasted image and a silent failure of the thing it is for.
-        """
-        if not (self.width_label or self.height_label or self.depth_label):
-            raise ValueError("a measurement overlay must carry at least one figure")
-        return self
 
 
 PAYLOAD_BY_EVENT_WITH_IMAGES: dict[EventName, type[BaseModel]] = {

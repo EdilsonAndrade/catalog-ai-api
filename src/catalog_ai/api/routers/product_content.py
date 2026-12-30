@@ -35,8 +35,14 @@ from catalog_ai.domain.product_content import (
     RequestRejected,
     validate_photos,
 )
-from catalog_ai.domain.product_image import ImageRequest, resolve_parts, resolve_scene_count
-from catalog_ai.infrastructure.image_pipeline import normalise
+from catalog_ai.domain.product_image import (
+    GeneratedImage,
+    ImageRequest,
+    MeasurementOverlay,
+    resolve_parts,
+    resolve_scene_count,
+)
+from catalog_ai.infrastructure.image_pipeline import draw_measurement_overlay, normalise
 
 router = APIRouter(prefix="/v1", tags=["product-content"])
 
@@ -62,6 +68,7 @@ async def create_product_content(
     generate_images: Annotated[bool | None, Form()] = None,
     generate_text: Annotated[bool | None, Form()] = None,
     generate_objections: Annotated[bool | None, Form()] = None,
+    image_count: Annotated[int | None, Form()] = None,
 ) -> Response:
     """Stream the results for one to five photos, an optional note and the three switches.
 
@@ -74,6 +81,11 @@ async def create_product_content(
     Each switch defaults to `None`, meaning absent, which `resolve_parts` reads as "yes". That
     is what keeps a request sending no switches identical to a contract 1.0 request.
 
+    `image_count` is likewise `None` when absent, which `resolve_scene_count` reads as the
+    default of three. Typed `int | None` rather than `int` so a value outside the range is
+    refused by the domain with the contract's own code and message, instead of by the framework
+    with a 422 the contract never mentions.
+
     Returns `Response` rather than `StreamingResponse` because a refused request is an ordinary
     JSON body: the whole point of pulling the first event here is that the status line is still
     open to negotiation at this stage.
@@ -82,6 +94,10 @@ async def create_product_content(
         # Decided before the uploads are read: a run that can produce nothing should not cost
         # the seller the time of sending their photos anywhere, let alone a provider call.
         parts = resolve_parts(generate_images, generate_text, generate_objections)
+        # Resolved here, before the uploads are read, so a mistyped count costs the seller
+        # nothing -- not even the time of sending their photos. Zero when images were not
+        # asked for, which is also what `image_summary` would report.
+        scene_count = resolve_scene_count(image_count) if parts.images else 0
     except RequestRejected as rejected:
         return _refusal(rejected.error)
 
@@ -100,18 +116,23 @@ async def create_product_content(
     # image events when, and only when, it is not None. `parts.images` is the decision; this
     # generator is that decision made concrete, so the two cannot drift apart.
     images = None
-    scene_count = 0
     if parts.images:
-        scene_count = resolve_scene_count(None)
-        # An async generator does not start until it is first iterated, so building it here
-        # costs nothing; the run reaches it only after the five text results.
-        images = generate_product_images(
-            image_llm,
-            validated,
-            ImageRequest(scene_count=scene_count, scene_instruction=cleaned_note),
-            normalise=normalise,
-            concurrency=settings.image_concurrency,
-        )
+        # A factory, not a generator: the measurement figures are only known once the facts
+        # call has returned, which happens inside the use case. This supplies the how; the use
+        # case calls it with the size it established, or with `None` when it established none.
+        def images(overlay: MeasurementOverlay | None) -> AsyncIterator[GeneratedImage]:
+            return generate_product_images(
+                image_llm,
+                validated,
+                ImageRequest(
+                    scene_count=scene_count,
+                    scene_instruction=cleaned_note,
+                    overlay=overlay,
+                ),
+                normalise=normalise,
+                draw_overlay=draw_measurement_overlay,
+                concurrency=settings.image_concurrency,
+            )
 
     events = generate_product_content(
         llm,

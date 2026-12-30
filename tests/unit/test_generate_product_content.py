@@ -12,8 +12,14 @@ from collections.abc import AsyncIterator
 import pytest
 from pydantic import ValidationError
 
-from catalog_ai.application.errors import SAFE_FAILURE_MESSAGE, ProviderFailure
+from catalog_ai.application.errors import (
+    SAFE_FAILURE_MESSAGE,
+    SAFE_IMAGE_FAILURE_MESSAGE,
+    ImageProviderFailure,
+    ProviderFailure,
+)
 from catalog_ai.application.use_cases.generate_product_content import (
+    ImagesFor,
     ProductContentEvent,
     generate_product_content,
 )
@@ -38,6 +44,7 @@ from catalog_ai.domain.product_image import (
     GenerationParts,
     ImageKind,
     ImageSummary,
+    MeasurementOverlay,
 )
 from tests.fakes import DEFAULT_CHUNKS, FakeProductContentLlm
 
@@ -492,14 +499,39 @@ class TestTheImagesInTheRun:
     """
 
     @staticmethod
-    async def _images(*kinds: ImageKind) -> AsyncIterator[GeneratedImage]:
-        for position, kind in enumerate(kinds):
+    def _images(*kinds: ImageKind) -> ImagesFor:
+        """A stand-in image run, shaped like the factory the use case now calls.
+
+        It takes the overlay and ignores it: what this class tests is where the image events
+        land in the stream, not how the measurement image is produced.
+        """
+
+        async def _run(_overlay: MeasurementOverlay | None) -> AsyncIterator[GeneratedImage]:
+            for position, kind in enumerate(kinds):
+                yield GeneratedImage(
+                    kind=kind,
+                    position=position,
+                    media_type=OUTPUT_MEDIA_TYPE,
+                    data=b"\xff\xd8\xff-jpeg",
+                )
+
+        return _run
+
+    @staticmethod
+    def _overlays_seen(seen: list[MeasurementOverlay | None]) -> ImagesFor:
+        """Records the overlay the use case passed, so the FR-019 link can be asserted."""
+
+        async def _run(overlay: MeasurementOverlay | None) -> AsyncIterator[GeneratedImage]:
+            seen.append(overlay)
+            # One image, because delivering none is now a failure rather than an empty set.
             yield GeneratedImage(
-                kind=kind,
-                position=position,
+                kind=ImageKind.SCENE,
+                position=0,
                 media_type=OUTPUT_MEDIA_TYPE,
                 data=b"\xff\xd8\xff-jpeg",
             )
+
+        return _run
 
     async def test_no_image_event_at_all_when_images_were_not_asked_for(self) -> None:
         """The default path, and the one every existing storefront call takes."""
@@ -581,23 +613,57 @@ class TestTheImagesInTheRun:
         assert isinstance(summary, ImageSummary)
         assert (summary.requested, summary.delivered) == (3, 2)
 
-    async def test_an_empty_set_still_sends_a_summary(self) -> None:
-        """Nothing arrived, and the seller is told that rather than left with a silent run."""
-        events = await _drain(
-            generate_product_content(
+    async def test_no_image_arriving_at_all_is_a_failure_not_an_empty_summary(self) -> None:
+        """The contract's failure table: `image_provider_failed` is "no image could be
+        delivered".
+
+        A summary reading "0 of 3" followed by `done` would describe a finished, successful run
+        that produced nothing the seller asked for. The text already yielded is untouched --
+        it was sent before this, and that is the whole point of the separate code.
+        """
+        events: list[ProductContentEvent] = []
+
+        with pytest.raises(ImageProviderFailure) as caught:
+            async for event in generate_product_content(
                 FakeProductContentLlm(),
                 _photos(),
                 "",
                 images=self._images(),
                 image_count=3,
+            ):
+                events.append(event)
+
+        assert caught.value.code is ErrorCode.IMAGE_PROVIDER_FAILED
+        # The seller's message says the text survived; the reason stays in the log.
+        assert caught.value.message == SAFE_IMAGE_FAILURE_MESSAGE
+        assert "3" in caught.value.reason
+
+        names = [name for name, _ in events]
+        # Every text result still arrived, and nothing claimed the run finished.
+        assert names.count(EventName.TITLES) == 1
+        assert EventName.DESCRIPTION in names
+        assert EventName.OBJECTIONS in names
+        assert EventName.IMAGE_SUMMARY not in names
+        assert EventName.DONE not in names
+
+    async def test_a_partial_set_is_a_shortfall_and_not_a_failure(self) -> None:
+        """FR-025a: good photographs are never discarded because a sibling failed."""
+        events = await _drain(
+            generate_product_content(
+                FakeProductContentLlm(),
+                _photos(),
+                "",
+                images=self._images(ImageKind.SCENE),
+                image_count=3,
             )
         )
 
         names = [name for name, _ in events]
-        assert names.count(EventName.IMAGE) == 0
+        assert names.count(EventName.IMAGE) == 1
         summary = next(payload for name, payload in events if name is EventName.IMAGE_SUMMARY)
         assert isinstance(summary, ImageSummary)
-        assert (summary.requested, summary.delivered) == (3, 0)
+        assert (summary.requested, summary.delivered) == (3, 1)
+        assert names[-1] is EventName.DONE
 
     async def test_the_summary_reports_a_measurement_image_only_when_one_arrived(self) -> None:
         """Read from what was delivered, so it cannot claim one that failed to be produced."""
@@ -617,6 +683,84 @@ class TestTheImagesInTheRun:
         # Two scenes were asked for and the measurement image rode on top: 3 delivered, which is
         # the one case where `delivered` may legitimately exceed `requested`.
         assert (summary.requested, summary.delivered) == (2, 3)
+
+    async def test_the_overlay_handed_over_is_the_one_this_run_established(self) -> None:
+        """FR-019 and FR-041, as a link rather than a coincidence.
+
+        The figures the measurement image will draw come from the same `Dimensions` the
+        `dimensions` event carries, because this is the only place either is read.
+        """
+        seen: list[MeasurementOverlay | None] = []
+        fake = FakeProductContentLlm(
+            dimensions=Dimensions(
+                length_cm=10, width_cm=15, height_cm=20, source=DimensionSource.PROMPT
+            )
+        )
+
+        await _drain(
+            generate_product_content(
+                fake, _photos(), "", images=self._overlays_seen(seen), image_count=1
+            )
+        )
+
+        assert len(seen) == 1
+        overlay = seen[0]
+        assert overlay is not None
+        assert (overlay.width_label, overlay.height_label, overlay.depth_label) == (
+            "15 cm",
+            "20 cm",
+            "10 cm",
+        )
+
+    async def test_an_unknown_size_hands_over_no_overlay_at_all(self) -> None:
+        """FR-021: no size established, so nothing for a measurement image to be built from."""
+        seen: list[MeasurementOverlay | None] = []
+
+        await _drain(
+            generate_product_content(
+                FakeProductContentLlm(),
+                _photos(),
+                "",
+                images=self._overlays_seen(seen),
+                image_count=1,
+            )
+        )
+
+        assert seen == [None]
+
+    async def test_a_height_alone_still_hands_over_an_overlay(self) -> None:
+        """The 2026-12-29 amendment, end of the chain: one dimension is enough to draw."""
+        seen: list[MeasurementOverlay | None] = []
+        fake = FakeProductContentLlm(
+            dimensions=Dimensions(height_cm=20, source=DimensionSource.PROMPT)
+        )
+
+        await _drain(
+            generate_product_content(
+                fake, _photos(), "", images=self._overlays_seen(seen), image_count=1
+            )
+        )
+
+        assert seen[0] is not None
+        assert seen[0].height_label == "20 cm"
+        assert seen[0].width_label is None
+
+    async def test_an_images_only_run_hands_over_no_overlay(self) -> None:
+        """No facts call means no size established, so no measurement image. Deliberate."""
+        seen: list[MeasurementOverlay | None] = []
+
+        await _drain(
+            generate_product_content(
+                FakeProductContentLlm(),
+                _photos(),
+                "",
+                parts=GenerationParts(text=False, objections=False),
+                images=self._overlays_seen(seen),
+                image_count=1,
+            )
+        )
+
+        assert seen == [None]
 
     async def test_the_images_carry_raw_bytes_for_the_api_layer_to_encode(self) -> None:
         """This layer never base64-encodes: transport belongs to `api/sse.py`."""
@@ -644,13 +788,16 @@ class TestEachPartCanBeSwitchedOff:
     """
 
     @staticmethod
-    async def _one_scene() -> AsyncIterator[GeneratedImage]:
-        yield GeneratedImage(
-            kind=ImageKind.SCENE,
-            position=0,
-            media_type=OUTPUT_MEDIA_TYPE,
-            data=b"\xff\xd8\xff-jpeg",
-        )
+    def _one_scene() -> ImagesFor:
+        async def _run(_overlay: MeasurementOverlay | None) -> AsyncIterator[GeneratedImage]:
+            yield GeneratedImage(
+                kind=ImageKind.SCENE,
+                position=0,
+                media_type=OUTPUT_MEDIA_TYPE,
+                data=b"\xff\xd8\xff-jpeg",
+            )
+
+        return _run
 
     async def test_with_the_text_off_no_titles_and_no_description_are_yielded(self) -> None:
         fake = FakeProductContentLlm()

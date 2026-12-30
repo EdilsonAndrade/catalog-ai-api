@@ -12,9 +12,9 @@ Imports `domain` and the port alone; the guard in tests/unit/test_architecture.p
 import asyncio
 import logging
 import time
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 
-from catalog_ai.application.errors import ProviderFailure
+from catalog_ai.application.errors import ImageProviderFailure, ProviderFailure
 from catalog_ai.application.ports import ProductContentLlmPort
 from catalog_ai.domain.product_content import (
     FIRST_RESULT_TIMEOUT_SECONDS,
@@ -37,9 +37,19 @@ from catalog_ai.domain.product_image import (
     ImageEventPayload,
     ImageKind,
     ImageSummary,
+    MeasurementOverlay,
+    overlay_for,
 )
 
 logger = logging.getLogger(__name__)
+
+ImagesFor = Callable[[MeasurementOverlay | None], AsyncIterator[GeneratedImage]]
+"""Build the image run, given the measurement figures this run established -- or `None`.
+
+A factory rather than a ready-made generator because the overlay is not knowable when the
+caller wires this up: the figures come from the facts call, which happens *inside* this use
+case. The API layer supplies the how; this decides the when and hands over the what.
+"""
 
 ProductContentEvent = tuple[EventName, EventPayload | ImageEventPayload]
 """One result, named. The API layer renders it; the use case decides what and when.
@@ -55,7 +65,7 @@ async def generate_product_content(
     note: str,
     *,
     parts: GenerationParts | None = None,
-    images: AsyncIterator[GeneratedImage] | None = None,
+    images: ImagesFor | None = None,
     image_count: int = 0,
 ) -> AsyncIterator[ProductContentEvent]:
     """Produce a run's results in the contract's fixed order, for the parts that were asked for.
@@ -83,12 +93,17 @@ async def generate_product_content(
     `parts` defaults to everything, which is what a request sending no switches means, so an
     omitted argument reproduces contract 1.0 exactly.
 
-    `images` is an already-constructed async generator or `None`. Async generators do not start
-    until first iterated, so passing one in costs nothing until the run reaches step 5 -- which
-    is what lets the caller build it without deciding when it runs. `None` means images were not
-    asked for, and then no image event of any kind is produced, not even a summary. It is the
-    only signal this generator reads about images: `parts.images` is the caller's decision, and
-    passing the generator is that decision made concrete.
+    `images` builds the image run and is called once, after the facts, with the measurement
+    figures this run established -- or with `None` when it established none, which is what makes
+    the measurement image appear only when there is a real size behind it (FR-019). `None` for
+    `images` itself means images were not asked for, and then no image event of any kind is
+    produced, not even a summary. It is the only signal this generator reads about images:
+    `parts.images` is the caller's decision, and passing a factory is that decision made
+    concrete.
+
+    A run that wants images but neither the text nor the objections never makes the facts call,
+    so it establishes no size and gets no measurement image. That is deliberate: a measurement
+    image exists only on top of a measurement the run actually produced.
 
     `note` is always a `str`: the API layer collapses absent and empty to `""`, because the
     contract says the two are equivalent.
@@ -150,7 +165,8 @@ async def generate_product_content(
         # a receiver written against version 1.0 that ignores unknown events observes exactly
         # the sequence it was built for.
         if images is not None:
-            async for event in _image_events(images, image_count):
+            overlay = overlay_for(facts.dimensions) if facts is not None else None
+            async for event in _image_events(images(overlay), image_count):
                 yield event
 
         yield EventName.DONE, Done()
@@ -296,10 +312,14 @@ async def _image_events(
 ) -> AsyncIterator[ProductContentEvent]:
     """Each image as it finishes, then the summary that states what actually arrived.
 
-    The summary is always sent when images were asked for, including when none arrived. That is
-    the whole reason it exists (FR-025a): without it, a run that produced five of nine would be
-    indistinguishable from a run that asked for five, and the seller would never learn that four
-    failed.
+    The summary is sent whenever at least one image arrived, however few. That is the whole
+    reason it exists (FR-025a): without it, a run that produced five of nine would be
+    indistinguishable from a run that asked for five, and the seller would never learn that
+    four failed.
+
+    None arriving at all is not a shortfall but a failure, and leaves by the other door: the
+    contract's failure table gives `image_provider_failed` for exactly that case, and an
+    `error` event ends the run without a `done`.
 
     `measurement_included` is read from what was delivered rather than from what was intended,
     so it cannot claim a measurement image that failed to be produced.
@@ -311,6 +331,14 @@ async def _image_events(
         delivered += 1
         measurement_included = measurement_included or image.kind is ImageKind.MEASUREMENT
         yield EventName.IMAGE, image
+
+    if delivered == 0 and requested > 0:
+        # Nothing at all arrived, which the contract's failure table calls
+        # `image_provider_failed`. A summary reading "0 of 3" would be a run that looks
+        # successful while having produced nothing the seller asked for -- and `done` would
+        # then claim the run finished. The text results already yielded stand: they were sent
+        # before this, and the error says so in the seller's own language.
+        raise ImageProviderFailure(f"no image could be delivered out of {requested} requested")
 
     if delivered < requested:
         logger.warning("image run delivered %d of %d requested images", delivered, requested)

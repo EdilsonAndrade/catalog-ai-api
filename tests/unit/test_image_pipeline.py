@@ -20,9 +20,10 @@ from catalog_ai.domain.product_image import (
     OUTPUT_MEDIA_TYPE,
     GeneratedImage,
     ImageKind,
+    MeasurementOverlay,
     fits_byte_ceiling,
 )
-from catalog_ai.infrastructure.image_pipeline import normalise
+from catalog_ai.infrastructure.image_pipeline import draw_measurement_overlay, normalise
 
 
 def _png(width: int, height: int, *, mode: str = "RGB", colour: object = (10, 120, 200)) -> bytes:
@@ -193,3 +194,111 @@ def test_undecodable_bytes_are_reported_as_a_provider_failure(payload: bytes) ->
     # The engineer's half names the size; the seller's half never mentions bytes at all.
     assert "not a decodable image" in caught.value.reason
     assert "imagens" in caught.value.message.lower()
+
+
+# --------------------------------------------------------------------------------------
+# draw_measurement_overlay: T034. FR-040, FR-041, FR-042.
+# --------------------------------------------------------------------------------------
+
+
+def _pixels(data: bytes) -> set[tuple[int, int, int]]:
+    """Every colour in the result, for asking whether anything was drawn at all."""
+    with _opened(data) as image:
+        return {tuple(colour) for _, colour in image.convert("RGB").getcolors(maxcolors=1 << 24)}
+
+
+ALL_THREE = MeasurementOverlay(width_label="15 cm", height_label="20 cm", depth_label="10 cm")
+
+
+def test_the_measurement_image_keeps_every_promise_a_scene_image_keeps() -> None:
+    """Square, 1200x1200, JPEG and under the ceiling: the overlay changes none of that."""
+    result = draw_measurement_overlay(_png(900, 600), ALL_THREE)
+
+    assert result is not None
+    assert fits_byte_ceiling(result)
+    with _opened(result) as image:
+        assert image.size == (OUTPUT_EDGE_PX, OUTPUT_EDGE_PX)
+        assert image.format == "JPEG"
+
+
+def test_the_figures_are_actually_drawn_onto_the_photograph() -> None:
+    """A plain photograph gains dark ink and white outlines; without the overlay it has neither.
+
+    Asserted on the pixels rather than on the call, because "the figures reached the image" is
+    the whole promise -- a version that computed the labels and drew nothing would pass any
+    test that only checked the arguments.
+    """
+    plain = _png(1200, 1200, colour=(200, 210, 220))
+
+    without = normalise(plain)
+    with_figures = draw_measurement_overlay(plain, ALL_THREE)
+
+    assert without is not None and with_figures is not None
+    assert with_figures != without
+    # The ink and the white stroke are both new: a near-black and a near-white that a flat
+    # grey-blue photograph contains nothing like.
+    colours = _pixels(with_figures)
+    assert any(sum(colour) < 150 for colour in colours), "no dark ink was drawn"
+    assert any(sum(colour) > 720 for colour in colours), "no white outline was drawn"
+
+
+def test_the_same_photograph_and_size_always_draw_the_same_bytes() -> None:
+    """Determinism is what lets this be tested without a model at all (research.md §4)."""
+    source = _png(900, 600)
+
+    assert draw_measurement_overlay(source, ALL_THREE) == draw_measurement_overlay(
+        source, ALL_THREE
+    )
+
+
+def test_a_dimension_that_was_never_established_draws_nothing() -> None:
+    """FR-021 and FR-041: a height-only product gets one line, not three with two blanks."""
+    source = _png(900, 600, colour=(200, 210, 220))
+
+    height_only = draw_measurement_overlay(source, MeasurementOverlay(height_label="20 cm"))
+    all_three = draw_measurement_overlay(source, ALL_THREE)
+
+    assert height_only is not None and all_three is not None
+    assert height_only != all_three
+    # Strictly less ink: fewer lines and fewer figures than the full overlay.
+    assert len(height_only) < len(all_three)
+
+
+@pytest.mark.parametrize(
+    "overlay",
+    [
+        MeasurementOverlay(width_label="15 cm"),
+        MeasurementOverlay(height_label="20 cm"),
+        MeasurementOverlay(depth_label="10 cm"),
+        MeasurementOverlay(width_label="15 cm", height_label="20 cm"),
+    ],
+)
+def test_every_combination_of_known_dimensions_produces_a_usable_image(
+    overlay: MeasurementOverlay,
+) -> None:
+    result = draw_measurement_overlay(_png(900, 600), overlay)
+
+    assert result is not None
+    assert fits_byte_ceiling(result)
+    with _opened(result) as image:
+        assert image.size == (OUTPUT_EDGE_PX, OUTPUT_EDGE_PX)
+
+
+def test_the_labels_drawn_are_the_overlay_s_own_strings() -> None:
+    """FR-041, structurally: two different sizes cannot produce the same picture.
+
+    The exact glyphs cannot be read back without OCR, so what is asserted is the property that
+    matters -- the drawing is a function of the labels, so a figure cannot drift from the
+    `dimensions` event that produced it.
+    """
+    source = _png(900, 600, colour=(200, 210, 220))
+
+    twenty = draw_measurement_overlay(source, MeasurementOverlay(height_label="20 cm"))
+    thirty = draw_measurement_overlay(source, MeasurementOverlay(height_label="30 cm"))
+
+    assert twenty != thirty
+
+
+def test_undecodable_bytes_fail_the_same_way_they_do_without_an_overlay() -> None:
+    with pytest.raises(ImageProviderFailure):
+        draw_measurement_overlay(b"not an image at all", ALL_THREE)

@@ -193,6 +193,25 @@ All configuration comes from the environment, or from a `.env` file (git-ignored
 | `ANTHROPIC_API_KEY` | unset | Credential for the model provider. Only the model adapter needs it. |
 | `CATALOG_AI_MODEL` | `claude-sonnet-5-6` | Model id used by the adapter. |
 | `CATALOG_AI_CORS_ORIGINS` | unset | Comma-separated origins allowed to call this service from a browser. Unset permits **no** cross-origin request — never `*`. |
+| `GEMINI_API_KEY` | unset | Credential for the **image** provider. Only the image adapter needs it. |
+| `CATALOG_AI_IMAGE_MODEL` | `gemini-2.5-flash-image` | Model id used to generate images. |
+| `CATALOG_AI_IMAGE_CONCURRENCY` | `3` | How many images may be generated at once. Raising it makes a run faster and a rate limit likelier. |
+
+**Image generation is optional, and the service runs fully without it.** With `GEMINI_API_KEY`
+unset, `GET /health` reports `image_generation_available: false`, the panel hides the switch,
+and a request that asks for images anyway fails with `image_provider_failed` while the text
+results of that same run still arrive. Nothing else in the service changes.
+
+#### What images cost
+
+Unlike the text half, images are billed **per image**, at roughly **US$0.039** each at the time
+of writing. A default run of three is about **12 cents**; the maximum of nine is about **35
+cents**, plus one more if a measurement image is produced. A failed image is retried once, so a
+provider having a bad minute can double that.
+
+This is the reason for several choices that would otherwise look over-careful: the count is
+refused outside 3–9 *before* any provider call, every stand-in in the test suite raises rather
+than returning a picture, and an abandoned run cancels the generations still in flight.
 
 ### Tests
 
@@ -208,7 +227,7 @@ a live model: the provider is reached through a port that tests satisfy with a s
 | `tests/unit/` | The business rules — title fitting, format sniffing, request validation, the event order, the objection retry, the SSE encoder; settings; the import guard that enforces the layering rule |
 | `tests/integration/` | The endpoint through a real HTTP round trip, and the Anthropic adapter against a stubbed SDK client |
 | `tests/e2e/` | One journey per user story through the HTTP API; the `/health` journey; cross-origin behaviour |
-| `tests/live/` | **Opt-in.** One real photograph through the real Claude API |
+| `tests/live/` | **Opt-in.** One real photograph through the real Claude API, and one real three-image run through the real Gemini API |
 
 #### The live test
 
@@ -227,6 +246,12 @@ every clone.
 It asserts shape and range only — the event order, the title limits, the objection count, the
 dimension source — never wording. A model is free to word the same product differently on two
 runs; it is not free to break the contract.
+
+`test_product_images_live.py` is the same idea for images, and **it spends about 12 cents a
+run**. It decodes the bytes that actually came down the wire and checks the format, the square
+size and the byte ceiling. It deliberately does *not* judge whether the product looks right:
+no automated check can tell "same colour, same shape, same layer lines", so that stays a
+person's job — step 5 of the feature's `quickstart.md`.
 
 ### Quality gates
 

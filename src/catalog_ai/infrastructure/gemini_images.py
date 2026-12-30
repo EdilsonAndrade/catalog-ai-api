@@ -15,6 +15,7 @@ a provider's idea of "square" must never become the contract's.
 """
 
 import logging
+import time
 from collections.abc import Sequence
 
 from google import genai
@@ -117,6 +118,7 @@ class GeminiImages:
             len(instruction),
         )
 
+        call_started = time.monotonic()
         try:
             response = await client.aio.models.generate_content(
                 model=model,
@@ -132,7 +134,7 @@ class GeminiImages:
             # is logged; the seller sees the fixed sentence in `message`.
             raise ImageProviderFailure(f"the image provider failed: {exc}") from exc
 
-        return self._only_image_in(response, kind, variation)
+        return self._only_image_in(response, kind, variation, time.monotonic() - call_started)
 
     def _instruction_text(self, instruction: str, variation: int) -> str:
         """What the model is asked for this particular image.
@@ -164,6 +166,7 @@ class GeminiImages:
         response: types.GenerateContentResponse,
         kind: ImageKind,
         variation: int,
+        elapsed: float,
     ) -> bytes:
         """The image bytes out of the response, or a provider failure.
 
@@ -179,11 +182,12 @@ class GeminiImages:
                 blob = part.inline_data
                 if blob is not None and blob.data:
                     logger.info(
-                        "image received: kind=%s, variation=%d, bytes=%d, mime=%s",
+                        "image received: kind=%s, variation=%d, bytes=%d, mime=%s, took=%.2fs",
                         kind.value,
                         variation,
                         len(blob.data),
                         blob.mime_type,
+                        elapsed,
                     )
                     return blob.data
 

@@ -122,3 +122,60 @@ def test_each_provider_dependency_has_exactly_one_import_site() -> None:
     assert not offenders, "Each provider dependency gets one import site:\n  " + "\n  ".join(
         offenders
     )
+
+
+# --------------------------------------------------------------------------------------
+# T045: the modules EDI-160 added, named rather than merely covered by the sweep above.
+# --------------------------------------------------------------------------------------
+
+#: Each new module, with what it is specifically forbidden to reach for. The sweep above
+#: already covers these; naming them means a failure says *which* promise broke, rather than
+#: "a module in application imports something it should not".
+NEW_MODULE_RULES = {
+    "domain/product_image.py": frozenset({"fastapi", "google", "PIL", "anthropic", "httpx"}),
+    "application/use_cases/generate_product_images.py": frozenset(
+        {"fastapi", "google", "PIL", "anthropic", "httpx"}
+    ),
+}
+
+
+def test_the_image_rules_depend_on_nothing_that_has_to_be_installed() -> None:
+    """The counts, the ceiling and the measurement rule stay testable on their own.
+
+    This is what makes `test_product_image_rules.py` able to assert the whole of User Story 4
+    and 5's logic without a provider SDK, an image library or a web framework present.
+    """
+    for relative, forbidden in NEW_MODULE_RULES.items():
+        source = PACKAGE_ROOT / relative
+        assert source.exists(), f"{relative} has moved; this guard needs updating"
+
+        offenders = {
+            name.split(".")[0]
+            for _, name in _imported_names(source)
+            if name.split(".")[0] in forbidden
+        }
+        assert offenders == set(), f"{relative} imports {sorted(offenders)}"
+
+
+def test_the_image_pipeline_is_still_the_only_place_pillow_is_used() -> None:
+    """Restated for the overlay, which is the second reason to reach for a drawing library.
+
+    `draw_measurement_overlay` was the obvious place for a second `from PIL import ImageDraw`
+    somewhere more convenient; keeping it here is what keeps the fallback in plan.md real.
+    """
+    users = {
+        str(source.relative_to(PACKAGE_ROOT)).replace("\\", "/")
+        for source in PACKAGE_ROOT.rglob("*.py")
+        for _, name in _imported_names(source)
+        if name.split(".")[0] == "PIL"
+    }
+
+    assert users == {SINGLE_IMPORT_SITE["PIL"]}
+
+
+def test_the_drawing_entry_points_both_live_in_that_one_module() -> None:
+    """Both halves of the image pipeline, so neither drifts into a layer that may not draw."""
+    pipeline = (PACKAGE_ROOT / "infrastructure" / "image_pipeline.py").read_text(encoding="utf-8")
+
+    assert "def normalise(" in pipeline
+    assert "def draw_measurement_overlay(" in pipeline

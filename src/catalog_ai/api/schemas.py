@@ -26,6 +26,13 @@ class HealthResponse(BaseModel):
     anthropic_api_key_configured: bool = Field(
         description="Whether the provider credential is present in configuration."
     )
+    image_generation_available: bool = Field(
+        default=False,
+        description=(
+            "Whether an image provider credential is present, so the panel can hide the "
+            "image switch instead of offering a button that can only fail."
+        ),
+    )
 
 
 def image_event(image: GeneratedImage) -> GeneratedImageEvent:

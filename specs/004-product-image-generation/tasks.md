@@ -111,20 +111,20 @@ the selected images to the product alongside the text.
 **Independent Test**: generate, press apply without touching anything, and find every image attached to
 the product.
 
-- [ ] T023 [P] [US3] Extend `../voxelasduo-app/lib/conteudoProduto/tipos.ts` with the `image` and `image_summary` event types, mirroring the contract's field names exactly
-- [ ] T024 [US3] Extend `../voxelasduo-app/lib/conteudoProduto/sse.ts` and `cliente.ts` to read the new events and ignore unknown ones rather than failing the run
+- [X] T023 [P] [US3] Extend `../voxelasduo-app/lib/conteudoProduto/tipos.ts` with the `image` and `image_summary` event types, mirroring the contract's field names exactly
+- [X] T024 [US3] Extend `../voxelasduo-app/lib/conteudoProduto/sse.ts` and `cliente.ts` to read the new events and ignore unknown ones rather than failing the run
   - **Tests**: extend the existing client tests — an image event is parsed into its typed shape, an unknown event is ignored, and a stream ending without `done` is still a failure
-- [ ] T025 [P] [US3] Create `../voxelasduo-app/lib/conteudoProduto/selecaoImagens.ts`: the selection rule — every arriving image starts selected, unselecting is allowed while more than one remains, and the last selected image cannot be unselected
+- [X] T025 [P] [US3] Create `../voxelasduo-app/lib/conteudoProduto/selecaoImagens.ts`: the selection rule — every arriving image starts selected, unselecting is allowed while more than one remains, and the last selected image cannot be unselected
   - **Tests**: new unit tests beside it — all images start selected; unselecting down to one works; unselecting the last one is refused and reports why; images arriving later are also selected
-- [ ] T026 [US3] Extend `../voxelasduo-app/lib/conteudoProduto/clienteFalso.ts` to emit fake image events, so the panel still demonstrates offline
-- [ ] T027 [US3] Add the image gallery to `../voxelasduo-app/components/admin/PainelConteudoIA.tsx`: each image shown as it arrives with a selection control, ordered by `position`, with the short-set message from `image_summary` when fewer arrived than were asked for
-- [ ] T028 [US3] Extend `../voxelasduo-app/lib/conteudoProduto/aplicarAoFormulario.ts` and the panel's apply handler to upload each selected image through the existing `/api/produtos/upload` route and append the returned URLs to the product's `fotos`, leaving the existing photographs and their order untouched
+- [X] T026 [US3] Extend `../voxelasduo-app/lib/conteudoProduto/clienteFalso.ts` to emit fake image events, so the panel still demonstrates offline
+- [X] T027 [US3] Add the image gallery to `../voxelasduo-app/components/admin/PainelConteudoIA.tsx`: each image shown as it arrives with a selection control, ordered by `position`, with the short-set message from `image_summary` when fewer arrived than were asked for
+- [X] T028 [US3] Extend `../voxelasduo-app/lib/conteudoProduto/aplicarAoFormulario.ts` and the panel's apply handler to upload each selected image through the existing `/api/produtos/upload` route and append the returned URLs to the product's `fotos`, leaving the existing photographs and their order untouched
   - **Tests**: extend the existing `aplicarAoFormulario` tests — selected images are appended after existing photographs, the existing order is preserved, unselected images are not uploaded, and a text-only run changes no photograph
 - [X] T028a [US3] Correct the measurements message in `../voxelasduo-app/components/admin/PainelConteudoIA.tsx` so a partially known size is shown rather than reported as nothing: today the panel says "não foi possível estabelecer as medidas pelas fotos nem pela observação" on the same screen where the description it just wrote states the height the seller typed
   - **Depends on**: T033a, which is what makes a partial size reportable at all. Both were pulled forward out of Phase E and done together on 2026-12-29, since T033a alone would have made the panel render `null × null × 20 cm`
   - **Tests**: Playwright — a stream carrying a height alone shows that height and no "não foi possível" message; a stream with `source="unknown"` and three nulls still shows it
-- [ ] T029 [US3] Write Playwright coverage in `../voxelasduo-app/e2e/` for the story: generate against a stubbed stream, assert every image is selected, press apply once and assert the photographs and the text landed with no error message shown; assert the last image cannot be unselected; run the same flow at a 390×844 viewport for FR-037
-- [ ] T030 [US3] Write `tests/e2e/test_product_images.py::test_images_and_text_in_one_run` — a single run with everything on produces the text and the images in the agreed order, which is the service-side half of the one-click flow
+- [X] T029 [US3] Write Playwright coverage in `../voxelasduo-app/e2e/` for the story: generate against a stubbed stream, assert every image is selected, press apply once and assert the photographs and the text landed with no error message shown; assert the last image cannot be unselected; run the same flow at a 390×844 viewport for FR-037
+- [X] T030 [US3] Write `tests/e2e/test_product_images.py::test_images_and_text_in_one_run` — a single run with everything on produces the text and the images in the agreed order, which is the service-side half of the one-click flow
 
 **Checkpoint**: a seller can go from photos to a published product. `make check` green and Playwright
 green.
@@ -140,22 +140,22 @@ that appears only when the size is real.
 **Independent Test (US5)**: run once with a stated size and get a measurement image; run once with no
 size anywhere and get none.
 
-- [ ] T031 [US4] Add the `image_count` form field to `src/catalog_ai/api/routers/product_content.py`, resolved through `resolve_scene_count` so an out-of-range value is refused as `invalid_image_count` before any provider call
+- [X] T031 [US4] Add the `image_count` form field to `src/catalog_ai/api/routers/product_content.py`, resolved through `resolve_scene_count` so an out-of-range value is refused as `invalid_image_count` before any provider call
   - **Tests**: extend `tests/integration/test_product_content_endpoint.py` — 2 and 12 return `400 invalid_image_count` with the allowed range named in Portuguese and no provider call; 5 is accepted; absent yields 3
-- [ ] T032 [US4] Add the count control to `../voxelasduo-app/components/admin/PainelConteudoIA.tsx`, preselected at 3, bounded 3–9, with the Mercado Livre six-photograph warning above 6
+- [X] T032 [US4] Add the count control to `../voxelasduo-app/components/admin/PainelConteudoIA.tsx`, preselected at 3, bounded 3–9, with the Mercado Livre six-photograph warning above 6
   - **Tests**: Playwright — the control defaults to 3, the warning appears at 7 and 8 and does not block generating, and no value outside 3–9 can be submitted
-- [ ] T033 [US4] Write `tests/e2e/test_product_images.py::test_requested_count_is_honoured` — a request for five scene images yields exactly five and `image_summary` reports five requested
+- [X] T033 [US4] Write `tests/e2e/test_product_images.py::test_requested_count_is_honoured` — a request for five scene images yields exactly five and `image_summary` reports five requested
 - [X] T033a [US5] Relax the all-or-nothing rule in `Dimensions` (`src/catalog_ai/domain/product_content.py`) so a source other than `unknown` carries **at least one** measurement rather than all three, with `unknown` still meaning all three are null, and update `prompts/product_content_facts.pt-BR.v1.md` to report the dimensions it established instead of falling back to `unknown` when one is missing
   - **Why**: found on 2026-12-29 — a live note of "este produto tem 20cm de altura" returned `source="unknown"` while the description used the 20 cm, so no measurement image could ever be produced for the commonest kind of note. See the 2026-12-29 clarification in spec.md
   - **Also**: amend `contracts/product-content.md` § 2.4, which states the all-or-nothing rule in so many words ("if only part of the size is known, `source` is `unknown` and all three are `null`"). A receiver may currently assume three-or-none, so this is a change they can see and the version note must say so
   - **Tests**: extend `tests/unit/test_product_content_rules.py` — a height alone is accepted with the other two null; `unknown` with any measurement present is still refused; nothing is estimated to fill the gap. Extend `tests/unit/test_prompts.py` for the instruction's wording, and `tests/unit/test_contract_examples.py` for the amended § 2.4
 - [X] T033b [US5] Make `overlay_for` and `MeasurementOverlay` carry only the dimensions that were established, so an absent one produces no label rather than an empty one (FR-021, FR-041)
   - **Tests**: extend `tests/unit/test_product_image_rules.py` — a height-only size yields an overlay with the height label and no others; an all-null size still yields `None`; a label is never produced for a null measurement
-- [ ] T034 [US5] Add `draw_measurement_overlay` to `src/catalog_ai/infrastructure/image_pipeline.py`: draw a dimension line with its centimetre figure for **each established** dimension at the fixed insets from research.md §4, drawing none for a dimension that is absent, over the clean photograph, before the JPEG encoding step
+- [X] T034 [US5] Add `draw_measurement_overlay` to `src/catalog_ai/infrastructure/image_pipeline.py`: draw a dimension line with its centimetre figure for **each established** dimension at the fixed insets from research.md §4, drawing none for a dimension that is absent, over the clean photograph, before the JPEG encoding step
   - **Tests**: extend `tests/unit/test_image_pipeline.py` — the exact label strings come from `MeasurementOverlay` and not from any model output; a 20 × 15 × 10 overlay draws `20 cm`, `15 cm` and `10 cm`; a height-only overlay draws `20 cm` alone and no empty lines; the result is still square, still JPEG and still under the ceiling; the overlay is byte-identical for identical input
-- [ ] T035 [US5] Extend `generate_product_images` to produce exactly one measurement image, and only when `overlay_for(dimensions)` returns an overlay, using the measurement prompt and the overlay step, positioned after the scene images and not counted against `scene_count`
+- [X] T035 [US5] Extend `generate_product_images` to produce exactly one measurement image, and only when `overlay_for(dimensions)` returns an overlay, using the measurement prompt and the overlay step, positioned after the scene images and not counted against `scene_count`
   - **Tests**: extend `tests/integration/test_generate_product_images.py` — a known size yields `scene_count + 1` images with exactly one of kind `measurement`; `source="unknown"` yields no measurement image; a note and a photo estimate disagreeing yields the note's figures (FR-022)
-- [ ] T036 [US5] Write `tests/e2e/test_product_images.py::test_measurement_image_only_when_the_size_is_real` — a note stating the size yields a measurement image whose `image_summary` sets `measurement_included`, and the same request with no size information yields `dimensions.source == "unknown"`, no measurement image, and `measurement_included` false
+- [X] T036 [US5] Write `tests/e2e/test_product_images.py::test_measurement_image_only_when_the_size_is_real` — a note stating the size yields a measurement image whose `image_summary` sets `measurement_included`, and the same request with no size information yields `dimensions.source == "unknown"`, no measurement image, and `measurement_included` false
 
 **Checkpoint**: counts and measurements complete. `make check` green.
 
@@ -169,19 +169,19 @@ messages.
 **Independent Test**: force the image provider to fail and confirm the seller sees a clear message while
 the text results stand.
 
-- [ ] T037 [US6] Add the retry to `generate_product_images`: each image is attempted exactly `IMAGE_RETRIES` times more on failure or timeout before being given up on
+- [X] T037 [US6] Add the retry to `generate_product_images`: each image is attempted exactly `IMAGE_RETRIES` times more on failure or timeout before being given up on
   - **Tests**: extend `tests/integration/test_generate_product_images.py` — an image failing once then succeeding is delivered; an image failing twice is not; the fake records exactly two attempts and no third
-- [ ] T038 [US6] Bound the image part of the run by `image_budget_seconds(count)` in `generate_product_images`, and emit `ImageSummary` as the closing image event whenever images were requested
+- [X] T038 [US6] Bound the image part of the run by `image_budget_seconds(count)` in `generate_product_images`, and emit `ImageSummary` as the closing image event whenever images were requested
   - **Tests**: extend `tests/integration/test_generate_product_images.py` with patched constants — exceeding the budget ends the image part as `image_provider_failed`; the summary reports `requested`, `delivered` and `measurement_included` correctly for a full set, a short set and an empty set
-- [ ] T039 [US6] Make an image failure non-fatal to the text in `generate_product_content`: an image failure after the text has been produced yields the text and then the image failure, never discarding what already arrived
+- [X] T039 [US6] Make an image failure non-fatal to the text in `generate_product_content`: an image failure after the text has been produced yields the text and then the image failure, never discarding what already arrived
   - **Tests**: extend `tests/unit/test_generate_product_content.py` — with the image port always failing, all five text events are still yielded and the run ends with the image failure rather than `done`
-- [ ] T040 [US6] Report image availability through the existing service-status path so the panel can hide the switch when no image provider is configured, and make the image use case refuse to start without one
+- [X] T040 [US6] Report image availability through the existing service-status path so the panel can hide the switch when no image provider is configured, and make the image use case refuse to start without one
   - **Tests**: extend the service-status unit tests and `tests/e2e/test_health.py` — availability is reported from configuration alone with no network call; a request asking for images with no key configured is refused plainly
-- [ ] T041 [US6] Write the Portuguese messages for `invalid_image_count`, `nothing_requested` and `image_provider_failed`, each naming which part of the run failed
+- [X] T041 [US6] Write the Portuguese messages for `invalid_image_count`, `nothing_requested` and `image_provider_failed`, each naming which part of the run failed
   - **Tests**: extend `tests/unit/test_product_content_rules.py` — every new code has a non-empty Portuguese message, and no message contains a provider name, a URL, a model id or a credential
-- [ ] T042 [US6] Handle an image failure in the panel: `../voxelasduo-app/components/admin/PainelConteudoIA.tsx` shows the message, keeps the text results applicable, and allows generating again without a reload
+- [X] T042 [US6] Handle an image failure in the panel: `../voxelasduo-app/components/admin/PainelConteudoIA.tsx` shows the message, keeps the text results applicable, and allows generating again without a reload
   - **Tests**: Playwright — after an `image_provider_failed` error the text is still shown and still applicable, the message names the images, and the generate button is live again
-- [ ] T043 [US6] Write `tests/e2e/test_product_images.py::test_image_failure_keeps_the_text` — with the image port failing, the five text events arrive, an `error` event carries `image_provider_failed` with status 502, and no `done` follows it
+- [X] T043 [US6] Write `tests/e2e/test_product_images.py::test_image_failure_keeps_the_text` — with the image port failing, the five text events arrive, an `error` event carries `image_provider_failed` with status 502, and no `done` follows it
 
 **Checkpoint**: every failure path behaves. `make check` green.
 
@@ -189,13 +189,13 @@ the text results stand.
 
 ## Phase G: Polish & Cross-Cutting Concerns
 
-- [ ] T044 [P] Add the per-run and per-image logging required by FR-029 and Principle III to `generate_product_images` and the Gemini adapter: the model used, the number requested, each image's outcome and duration, and the retry count — the note's length but never its text, and never a credential or image bytes
+- [X] T044 [P] Add the per-run and per-image logging required by FR-029 and Principle III to `generate_product_images` and the Gemini adapter: the model used, the number requested, each image's outcome and duration, and the retry count — the note's length but never its text, and never a credential or image bytes
   - **Tests**: extend the use case's integration tests with `caplog` — a run logs its start and its outcome, a failure logs the reason, and no log record contains the note's text or the key
-- [ ] T045 [P] Extend `tests/unit/test_architecture.py` to cover the new modules: `domain/product_image.py` imports no FastAPI and no SDK; `google-genai` is imported only by `infrastructure/gemini_images.py`; Pillow only by `infrastructure/image_pipeline.py`; `application/` imports neither
-- [ ] T046 [P] Add `tests/live/test_product_images_live.py` behind the existing live marker: one real three-image run asserting the shape, the format and the byte ceiling of what comes back — never run in `make check`
-- [ ] T047 [P] Update `README.md` with the two new environment variables, what they cost, and the note that image generation is optional and the service runs without it
+- [X] T045 [P] Extend `tests/unit/test_architecture.py` to cover the new modules: `domain/product_image.py` imports no FastAPI and no SDK; `google-genai` is imported only by `infrastructure/gemini_images.py`; Pillow only by `infrastructure/image_pipeline.py`; `application/` imports neither
+- [X] T046 [P] Add `tests/live/test_product_images_live.py` behind the existing live marker: one real three-image run asserting the shape, the format and the byte ceiling of what comes back — never run in `make check`
+- [X] T047 [P] Update `README.md` with the two new environment variables, what they cost, and the note that image generation is optional and the service runs without it
 - [ ] T048 Run the full manual flow in [quickstart.md](./quickstart.md) end to end, on a desktop and on a phone, and record the result — Principle V; the feature is not done until this passes
-- [ ] T049 Run `make check` one final time, confirm `ruff`, `mypy --strict` and every test are green, and that no unit, integration or e2e test called a live model
+- [X] T049 Run `make check` one final time, confirm `ruff`, `mypy --strict` and every test are green, and that no unit, integration or e2e test called a live model
 
 ---
 
@@ -250,6 +250,31 @@ make a listing competitive rather than merely complete.
 **Total**: 52 tasks — 10 foundation, 9 for US1, 3 for US2, 9 for US3, 8 for US4+US5, 7 for US6, 6 polish.
 T028a, T033a and T033b were added on 2026-12-29 after a live run showed a one-dimension note
 reported as no size at all; see the clarification of that date in spec.md.
+
+### Decisions taken while implementing Phase D (2026-12-29)
+
+- **The SSE reader kept its own second list of event names**, so the service could send `image`
+  and the panel would drop it in silence, with no error anywhere. `NOMES_VALIDOS` now derives
+  from `ORDEM_EVENTOS`, so a seventh event cannot be added to the contract and forgotten in the
+  reader. This was the second reason no photographs reached the panel, besides the switch.
+- **`image_summary.delivered` counts the measurement image, `requested` does not.** Subtracting
+  one from the other hides a failed scene whenever the measurement image arrives: three asked
+  for, two scenes plus the measurement, `delivered: 3`, and nothing looks wrong. `avisoDeFaltantes`
+  discounts the measurement image before comparing.
+- **SR-2 is checked against what the run asked for**, not loosened. A run with text switched off
+  may legitimately open with `dimensions` or `image`, but a run that did ask for text still fails
+  if the titles never come — which is what the rule exists to catch. The reducer carries
+  `pediu` for this.
+- **The generated images are appended to the product's photographs, never substituted** (FR-038).
+  The first photograph is the listing's cover, so entering ahead of it would change the cover
+  without being asked, and the uploaded photographs are the very ones the service worked from.
+- **The upload reuses `/api/produtos/upload`**, the route the product form already posts
+  photographs to: same validation, same storage, one path for product photographs. The upload is
+  storage, not saving the product, which is how the form has always treated photographs — FR-030
+  still holds, and the Playwright test asserts it with the upload excluded.
+- **The panel asks for all three parts by default.** The Playwright helper `gerarComSucesso`
+  switches images off, so the text tests do not drag a gallery and an upload through every
+  assertion; the image tests opt in and stub the upload route.
 
 ---
 

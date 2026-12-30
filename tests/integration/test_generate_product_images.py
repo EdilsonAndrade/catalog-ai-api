@@ -25,8 +25,9 @@ from catalog_ai.domain.product_image import (
     GeneratedImage,
     ImageKind,
     ImageRequest,
+    MeasurementOverlay,
 )
-from catalog_ai.infrastructure.image_pipeline import normalise
+from catalog_ai.infrastructure.image_pipeline import draw_measurement_overlay, normalise
 from tests.fakes import FakeProductImageLlm, tiny_png
 
 pytestmark = pytest.mark.anyio
@@ -42,14 +43,16 @@ async def _collect(
     scene_count: int = 3,
     instruction: str = "",
     concurrency: int = 3,
+    overlay: MeasurementOverlay | None = None,
 ) -> list[GeneratedImage]:
     return [
         image
         async for image in generate_product_images(
             fake,
             _photos(),
-            ImageRequest(scene_count=scene_count, scene_instruction=instruction),
+            ImageRequest(scene_count=scene_count, scene_instruction=instruction, overlay=overlay),
             normalise=normalise,
+            draw_overlay=draw_measurement_overlay,
             concurrency=concurrency,
         )
     ]
@@ -232,3 +235,161 @@ async def test_a_consumer_that_stops_early_leaves_no_call_running() -> None:
     # Nothing left behind: every task this run created is finished or cancelled.
     pending = [task for task in asyncio.all_tasks() if task.get_name().startswith("scene-image-")]
     assert pending == []
+
+
+# --------------------------------------------------------------------------------------
+# The measurement image: T035. FR-019, FR-020, FR-022.
+# --------------------------------------------------------------------------------------
+
+SIZE_KNOWN = MeasurementOverlay(width_label="15 cm", height_label="20 cm", depth_label="10 cm")
+
+
+async def test_an_established_size_adds_one_measurement_image_on_top() -> None:
+    """FR-020: produced in addition to the scene images, never counted against them."""
+    fake = FakeProductImageLlm()
+
+    images = await _collect(fake, scene_count=3, overlay=SIZE_KNOWN)
+
+    assert len(images) == 4
+    kinds = [image.kind for image in images]
+    assert kinds.count(ImageKind.SCENE) == 3
+    assert kinds.count(ImageKind.MEASUREMENT) == 1
+
+
+async def test_no_established_size_adds_no_measurement_image() -> None:
+    """FR-021: nothing to draw, so nothing is produced -- and nothing is paid for."""
+    fake = FakeProductImageLlm()
+
+    images = await _collect(fake, scene_count=3, overlay=None)
+
+    assert len(images) == 3
+    assert all(image.kind is ImageKind.SCENE for image in images)
+    assert len(fake.attempts) == 3
+
+
+async def test_the_measurement_image_sorts_after_every_scene_image() -> None:
+    """Its position is the next one up, so ordering by position needs no special case."""
+    images = await _collect(FakeProductImageLlm(), scene_count=4, overlay=SIZE_KNOWN)
+
+    by_position = sorted(images, key=lambda image: image.position)
+    assert by_position[-1].kind is ImageKind.MEASUREMENT
+    assert by_position[-1].position == 4
+    assert [image.position for image in by_position] == [0, 1, 2, 3, 4]
+
+
+async def test_the_measurement_image_really_carries_the_drawn_figures() -> None:
+    """Not merely labelled `measurement`: its bytes differ from a plain scene image.
+
+    Both come from the same fake provider bytes, so any difference is the overlay -- which is
+    the only thing that distinguishes the two in the pipeline.
+    """
+    images = await _collect(FakeProductImageLlm(), scene_count=3, overlay=SIZE_KNOWN)
+
+    scene = next(image for image in images if image.kind is ImageKind.SCENE)
+    measurement = next(image for image in images if image.kind is ImageKind.MEASUREMENT)
+
+    assert measurement.data != scene.data
+    assert measurement.media_type == OUTPUT_MEDIA_TYPE
+
+
+async def test_the_measurement_image_is_asked_for_without_the_scene_note() -> None:
+    """A note asking for a mossy rock must not end up under the dimension lines."""
+    fake = FakeProductImageLlm()
+
+    await _collect(
+        fake,
+        scene_count=3,
+        instruction="Coloque numa pedra coberta de musgo.",
+        overlay=SIZE_KNOWN,
+    )
+
+    measurement_instructions = [
+        instruction
+        for instruction, kind in zip(fake.instructions, fake.kinds, strict=True)
+        if kind is ImageKind.MEASUREMENT
+    ]
+    assert measurement_instructions == [""]
+
+
+async def test_a_failed_measurement_image_costs_the_scene_images_nothing() -> None:
+    """FR-025a applies to it like any other image: the rest still arrive."""
+    # The measurement image is the one at position `scene_count`.
+    fake = FakeProductImageLlm(fail_variations={3})
+
+    images = await _collect(fake, scene_count=3, overlay=SIZE_KNOWN)
+
+    assert len(images) == 3
+    assert all(image.kind is ImageKind.SCENE for image in images)
+
+
+async def test_figures_without_a_way_to_draw_them_is_a_wiring_mistake() -> None:
+    """Loud rather than quiet: the alternative is shipping a scene image labelled measurement."""
+    with pytest.raises(ValueError, match="draw"):
+        [
+            image
+            async for image in generate_product_images(
+                FakeProductImageLlm(),
+                _photos(),
+                ImageRequest(scene_count=3, overlay=SIZE_KNOWN),
+                normalise=normalise,
+                concurrency=3,
+            )
+        ]
+
+
+# --------------------------------------------------------------------------------------
+# The run's budget: T038. FR-023.
+# --------------------------------------------------------------------------------------
+
+
+async def test_the_run_stops_at_its_budget_and_keeps_what_arrived(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """FR-023: a provider slow on every image cannot hold the seller past the ceiling.
+
+    The budget is shortened rather than the clock advanced, so this exercises the real
+    `asyncio.timeout` path at a speed a test suite can afford.
+    """
+    monkeypatch.setattr(
+        "catalog_ai.application.use_cases.generate_product_images.image_budget_seconds",
+        lambda _count: 1,
+    )
+    # Two images answer at once; the third stalls well past the shortened budget.
+    fake = FakeProductImageLlm(stall_variations={2}, stall_seconds=30)
+
+    images = await _collect(fake, scene_count=3, concurrency=3)
+
+    assert [image.position for image in sorted(images, key=lambda i: i.position)] == [0, 1]
+
+
+async def test_a_consumer_that_leaves_early_stops_the_work_still_running() -> None:
+    """An abandoned run must stop billing: the seller closed the panel, so stop generating.
+
+    Asserted on the tasks themselves rather than on a count of calls, because the point is
+    that nothing is left *running* -- a provider call still in flight is one still being paid
+    for, whether or not its result is ever read.
+    """
+    # The first image answers at once; the other two would take far longer than this test.
+    fake = FakeProductImageLlm(stall_variations={1, 2}, stall_seconds=0.1)
+
+    run = generate_product_images(
+        fake,
+        _photos(),
+        ImageRequest(scene_count=3),
+        normalise=normalise,
+        concurrency=3,
+    )
+
+    first = await anext(run)
+    assert first.position == 0
+
+    # The same shape as a seller closing the panel part-way through.
+    await run.aclose()
+    await asyncio.sleep(0)
+
+    # Long enough that the other two would certainly have finished had they been left alone.
+    await asyncio.sleep(0.25)
+
+    assert fake.completed == [(ImageKind.SCENE, 0)], (
+        "an abandoned run kept generating -- and kept being billed for -- images nobody reads"
+    )

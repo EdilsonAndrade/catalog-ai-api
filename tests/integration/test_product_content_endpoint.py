@@ -32,6 +32,11 @@ from catalog_ai.domain.product_content import (
     ErrorCode,
     EventName,
 )
+from catalog_ai.domain.product_image import (
+    DEFAULT_SCENE_IMAGES,
+    MAX_SCENE_IMAGES,
+    MIN_SCENE_IMAGES,
+)
 from catalog_ai.infrastructure.settings import Settings
 from tests.fakes import (
     DEFAULT_CHUNKS,
@@ -725,3 +730,77 @@ class TestTheThreeSwitches:
         names = [name for name, _ in await _collect(response)]
         assert EventName.IMAGE.value not in names
         assert images.attempts == []
+
+
+class TestTheImageCount:
+    """T031: `image_count` over real HTTP, refused by the domain and not by the framework."""
+
+    async def test_an_absent_count_yields_the_default(
+        self, make_app: Callable[..., FastAPI]
+    ) -> None:
+        images = FakeProductImageLlm()
+
+        async with _client(make_app(FakeProductContentLlm(), images)) as client:
+            response = await client.post(ENDPOINT, files=_photo_parts(JPEG))
+
+        assert response.status_code == 200
+        frames = await _collect(response)
+        summary = next(payload for name, payload in frames if name == EventName.IMAGE_SUMMARY.value)
+        assert summary["requested"] == DEFAULT_SCENE_IMAGES
+
+    async def test_a_count_inside_the_range_is_honoured(
+        self, make_app: Callable[..., FastAPI]
+    ) -> None:
+        images = FakeProductImageLlm()
+
+        async with _client(make_app(FakeProductContentLlm(), images)) as client:
+            response = await client.post(
+                ENDPOINT, files=_photo_parts(JPEG), data={"image_count": "5"}
+            )
+
+        assert response.status_code == 200
+        frames = await _collect(response)
+        assert len([1 for name, _ in frames if name == EventName.IMAGE.value]) == 5
+        assert len(images.attempts) == 5
+
+    @pytest.mark.parametrize("asked", ["2", "12", "0", "-1"])
+    async def test_a_count_outside_the_range_is_refused_before_any_provider_call(
+        self, make_app: Callable[..., FastAPI], asked: str
+    ) -> None:
+        """FR-018: a mistyped number costs nothing, and says what the range is."""
+        content = FakeProductContentLlm()
+        images = FakeProductImageLlm()
+
+        async with _client(make_app(content, images)) as client:
+            response = await client.post(
+                ENDPOINT, files=_photo_parts(JPEG), data={"image_count": asked}
+            )
+
+        assert response.status_code == STATUS_BY_ERROR_CODE[ErrorCode.INVALID_IMAGE_COUNT] == 400
+        assert response.headers["content-type"].startswith("application/json")
+
+        body = response.json()
+        assert body["code"] == ErrorCode.INVALID_IMAGE_COUNT.value
+        # The seller is told the range, not merely that the number was wrong.
+        assert str(MIN_SCENE_IMAGES) in body["message"]
+        assert str(MAX_SCENE_IMAGES) in body["message"]
+
+        assert content.calls == []
+        assert images.attempts == []
+
+    async def test_the_count_is_ignored_when_images_were_not_asked_for(
+        self, make_app: Callable[..., FastAPI]
+    ) -> None:
+        """An out-of-range count cannot refuse a run that was never going to make images.
+
+        Otherwise a panel that leaves a stale count in the form would block a text-only run
+        for a number nothing was going to read.
+        """
+        async with _client(make_app(FakeProductContentLlm(), FakeProductImageLlm())) as client:
+            response = await client.post(
+                ENDPOINT,
+                files=_photo_parts(JPEG),
+                data={"image_count": "99", "generate_images": "false"},
+            )
+
+        assert response.status_code == 200
